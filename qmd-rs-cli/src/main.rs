@@ -13,6 +13,27 @@ use std::process::ExitCode;
 
 mod mcp;
 
+/// Write a line to stdout, returning an error instead of panicking.
+///
+/// `println!` panics when stdout is closed (EPIPE), and the release profile's
+/// `panic = "abort"` turns that into SIGABRT and a core dump. A caller that
+/// stops reading early is normal (`qmd ... | head`, a timed-out parent), so
+/// writes go through `?` and `main` treats a broken pipe as a quiet exit.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout().lock(), $($arg)*)?
+    }};
+}
+
+/// Write a line to stderr, ignoring failure (a closed stderr must not panic).
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 use clap::{Parser, Subcommand};
 use qmd_rs::{
     Collection, DoctorCheckStatus, LlmConfig, LlmProvider, Qmd, parse_or_expand_query,
@@ -311,14 +332,18 @@ fn main() -> ExitCode {
             && !matches!(&cli.command, Command::Doctor { .. })
             && let Some(notice) = prepare_default_index(&index, Path::new("index.sqlite"))?
         {
-            eprintln!("notice: {notice}");
+            errln!("notice: {notice}");
         }
         run(&index, cli.command)
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader went away; there is no one left to report to.
+        Err(qmd_rs::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            ExitCode::SUCCESS
+        }
         Err(e) => {
-            eprintln!("error: {e}");
+            errln!("error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -500,30 +525,32 @@ fn cmd_collection(index: &Path, action: CollectionAction) -> qmd_rs::Result<()> 
                 .map_err(|e| qmd_rs::Error::Config(format!("{}: {e}", path.display())))?;
             let coll = Collection::new(&name, abs.to_string_lossy().as_ref()).with_pattern(pattern);
             qmd.register_collection(&coll)?;
-            println!("registered collection '{name}' at {}", abs.display());
+            out!("registered collection '{name}' at {}", abs.display());
         }
         CollectionAction::List { json } => {
             let colls = qmd.list_collections()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&colls)?);
+                out!("{}", serde_json::to_string_pretty(&colls)?);
             } else if colls.is_empty() {
-                println!("no collections registered");
+                out!("no collections registered");
             } else {
                 for c in &colls {
-                    println!(
+                    out!(
                         "{:<16} {:<40} {} docs",
-                        c.collection.name, c.collection.path, c.doc_count
+                        c.collection.name,
+                        c.collection.path,
+                        c.doc_count
                     );
                 }
             }
         }
         CollectionAction::Remove { name } => {
             let n = qmd.remove_collection(&name)?;
-            println!("removed '{name}' ({n} documents)");
+            out!("removed '{name}' ({n} documents)");
         }
         CollectionAction::Rename { old, new } => {
             qmd.rename_collection(&old, &new)?;
-            println!("renamed '{old}' → '{new}'");
+            out!("renamed '{old}' → '{new}'");
         }
     }
     Ok(())
@@ -537,12 +564,16 @@ fn cmd_update(index: &Path, collections: &[String]) -> qmd_rs::Result<()> {
         Some(collections.iter().map(String::as_str).collect())
     };
     let r = qmd.update(filter.as_deref())?;
-    println!(
+    out!(
         "{} collections: {} indexed, {} updated, {} unchanged, {} removed",
-        r.collections, r.indexed, r.updated, r.unchanged, r.removed
+        r.collections,
+        r.indexed,
+        r.updated,
+        r.unchanged,
+        r.removed
     );
     for failure in &r.failures {
-        eprintln!("failed: {}: {}", failure.path, failure.reason);
+        errln!("failed: {}: {}", failure.path, failure.reason);
     }
     if !r.failures.is_empty() {
         return Err(qmd_rs::Error::Config(format!(
@@ -562,11 +593,11 @@ fn cmd_embed(
     let mut qmd = Qmd::open(index)?;
     if force {
         qmd.clear_embeddings()?;
-        println!("cleared all embeddings");
+        out!("cleared all embeddings");
     }
     let r = qmd.embed_with_batch_in_collection(batch, collection)?;
     for message in &r.failure_messages {
-        eprintln!("{message}");
+        errln!("{message}");
     }
     embed_report(r.embedded, r.chunks, r.remaining, r.failures)
 }
@@ -581,7 +612,7 @@ fn embed_report(
     remaining: usize,
     failures: usize,
 ) -> qmd_rs::Result<()> {
-    println!(
+    out!(
         "{embedded} documents embedded, {chunks} chunks; {remaining} remaining; {failures} failures"
     );
     if failures > 0 {
@@ -679,7 +710,7 @@ fn cmd_expand(
     }
     let queries = parse_or_expand_query(query, Some(&config));
     if json {
-        println!("{}", serde_json::to_string_pretty(&queries)?);
+        out!("{}", serde_json::to_string_pretty(&queries)?);
     } else {
         for q in &queries {
             let kind_str = match q.kind {
@@ -688,7 +719,7 @@ fn cmd_expand(
                 qmd_rs::QueryType::Hyde => "hyde",
                 _ => "query",
             };
-            println!("{kind_str}: {}", q.text);
+            out!("{kind_str}: {}", q.text);
         }
     }
     Ok(())
@@ -714,22 +745,22 @@ fn print_search_results(
             .collect();
 
         if json {
-            println!("{}", serde_json::to_string_pretty(&paths)?);
+            out!("{}", serde_json::to_string_pretty(&paths)?);
         } else {
             for path in paths {
-                println!("{path}");
+                out!("{path}");
             }
         }
         return Ok(());
     }
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&filtered)?);
+        out!("{}", serde_json::to_string_pretty(&filtered)?);
     } else if filtered.is_empty() {
-        println!("no results");
+        out!("no results");
     } else {
         for r in filtered {
-            println!(
+            out!(
                 "{:.3}  #{} {} — {}",
                 r.score,
                 r.doc.docid(),
@@ -750,25 +781,27 @@ fn cmd_ls(index: &Path, path: Option<&str>, json: bool) -> qmd_rs::Result<()> {
         };
         let docs = qmd.ls(Some(coll), subpath)?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&docs)?);
+            out!("{}", serde_json::to_string_pretty(&docs)?);
         } else if docs.is_empty() {
-            println!("no matching documents");
+            out!("no matching documents");
         } else {
             for d in docs {
-                println!("#{:<6} {} — {}", d.docid, d.path, d.title);
+                out!("#{:<6} {} — {}", d.docid, d.path, d.title);
             }
         }
     } else {
         let colls = qmd.list_collections()?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&colls)?);
+            out!("{}", serde_json::to_string_pretty(&colls)?);
         } else if colls.is_empty() {
-            println!("no collections registered");
+            out!("no collections registered");
         } else {
             for c in &colls {
-                println!(
+                out!(
                     "{:<16} {:<40} {} docs",
-                    c.collection.name, c.collection.path, c.doc_count
+                    c.collection.name,
+                    c.collection.path,
+                    c.doc_count
                 );
             }
         }
@@ -800,11 +833,11 @@ fn cmd_get(
     }
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        out!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        println!("# {}\n", doc.title);
+        out!("# {}\n", doc.title);
         if let Some(body) = &doc.body {
-            println!("{body}");
+            out!("{body}");
         }
     }
     Ok(())
@@ -833,18 +866,18 @@ fn cmd_multi_get(
     }
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&items)?);
+        out!("{}", serde_json::to_string_pretty(&items)?);
     } else if items.is_empty() {
-        println!("no documents matched");
+        out!("no documents matched");
     } else {
         for item in items {
-            println!("=== {} (#{})\n", item.path, item.docid);
+            out!("=== {} (#{})\n", item.path, item.docid);
             if item.skipped {
                 if let Some(reason) = &item.skip_reason {
-                    println!("[skipped: {reason}]\n");
+                    out!("[skipped: {reason}]\n");
                 }
             } else if let Some(body) = &item.body {
-                println!("{body}\n");
+                out!("{body}\n");
             }
         }
     }
@@ -855,20 +888,22 @@ fn cmd_status(index: &Path, json: bool) -> qmd_rs::Result<()> {
     let qmd = Qmd::open(index)?;
     let s = qmd.status()?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&s)?);
+        out!("{}", serde_json::to_string_pretty(&s)?);
     } else {
-        println!("documents:        {}", s.total_documents);
-        println!("needs embedding:  {}", s.needs_embedding);
-        println!(
+        out!("documents:        {}", s.total_documents);
+        out!("needs embedding:  {}", s.needs_embedding);
+        out!(
             "vector index:     {}",
             if s.has_vector_index { "yes" } else { "no" }
         );
         if !s.collections.is_empty() {
-            println!("\ncollections:");
+            out!("\ncollections:");
             for c in &s.collections {
-                println!(
+                out!(
                     "  {:<16} {} docs  {}",
-                    c.collection.name, c.doc_count, c.collection.path,
+                    c.collection.name,
+                    c.doc_count,
+                    c.collection.path,
                 );
             }
         }
@@ -879,7 +914,7 @@ fn cmd_status(index: &Path, json: bool) -> qmd_rs::Result<()> {
 fn cmd_doctor(index: &Path, json: bool) -> qmd_rs::Result<()> {
     let report = Qmd::doctor(index)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        out!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         for check in &report.checks {
             let status = match check.status {
@@ -888,7 +923,7 @@ fn cmd_doctor(index: &Path, json: bool) -> qmd_rs::Result<()> {
                 DoctorCheckStatus::Error => "error",
                 _ => "unknown",
             };
-            println!("{status:<7} {:<24} {}", check.name, check.detail);
+            out!("{status:<7} {:<24} {}", check.name, check.detail);
         }
     }
     if report.has_errors() {
@@ -906,9 +941,9 @@ fn cmd_context(index: &Path, action: ContextAction) -> qmd_rs::Result<()> {
             text,
         } => {
             if qmd.set_context(&collection, &path, &text)? {
-                println!("context set for {collection}:{path}");
+                out!("context set for {collection}:{path}");
             } else {
-                eprintln!("collection '{collection}' not found");
+                errln!("collection '{collection}' not found");
             }
         }
         ContextAction::List { json } => {
@@ -926,31 +961,31 @@ fn cmd_context(index: &Path, action: ContextAction) -> qmd_rs::Result<()> {
                         );
                     }
                 }
-                println!("{}", serde_json::to_string_pretty(&all)?);
+                out!("{}", serde_json::to_string_pretty(&all)?);
             } else {
                 if let Some(g) = &global {
-                    println!("*  /  {g}");
+                    out!("*  /  {g}");
                 }
                 for c in &colls {
                     for (p, t) in &c.context {
-                        println!("{}  {}  {t}", c.name, p);
+                        out!("{}  {}  {t}", c.name, p);
                     }
                 }
             }
         }
         ContextAction::Remove { collection, path } => {
             if qmd.remove_context(&collection, &path)? {
-                println!("context removed for {collection}:{path}");
+                out!("context removed for {collection}:{path}");
             } else {
-                eprintln!("context not found");
+                errln!("context not found");
             }
         }
         ContextAction::Global { text } => {
             qmd.set_global_context(text.as_deref())?;
             if text.is_some() {
-                println!("global context set");
+                out!("global context set");
             } else {
-                println!("global context cleared");
+                out!("global context cleared");
             }
         }
     }
@@ -960,14 +995,14 @@ fn cmd_context(index: &Path, action: ContextAction) -> qmd_rs::Result<()> {
 fn cmd_cleanup(index: &Path) -> qmd_rs::Result<()> {
     let qmd = Qmd::open(index)?;
     let n = qmd.cleanup()?;
-    println!("{n} items cleaned up");
+    out!("{n} items cleaned up");
     Ok(())
 }
 
 fn cmd_vacuum(index: &Path) -> qmd_rs::Result<()> {
     let qmd = Qmd::open(index)?;
     qmd.vacuum()?;
-    println!("database vacuumed");
+    out!("database vacuumed");
     Ok(())
 }
 
