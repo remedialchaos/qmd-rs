@@ -25,6 +25,8 @@ use crate::db::{
 };
 #[cfg(feature = "fastembed")]
 use crate::embed::Embedder;
+#[cfg(feature = "model2vec")]
+use crate::embed::Model2VecEmbedder;
 use crate::embed::{
     DEFAULT_EMBEDDING_DIMS, DEFAULT_MODEL_ID, EmbeddingEngine,
     default_embedding_fingerprint_with_chunker, embedding_fingerprint_for,
@@ -287,7 +289,14 @@ impl Qmd {
             self.embedder = Some(Box::new(Embedder::new()?));
             Ok(())
         }
-        #[cfg(not(feature = "fastembed"))]
+        #[cfg(all(not(feature = "fastembed"), feature = "model2vec"))]
+        {
+            Err(Error::Embedding(
+                "no embedder configured; attach a Model2VecEmbedder (e.g. via Qmd::with_model2vec_dir or Qmd::set_embedder), enable a fastembed-* feature, or provide a custom EmbeddingEngine"
+                    .into(),
+            ))
+        }
+        #[cfg(all(not(feature = "fastembed"), not(feature = "model2vec")))]
         {
             Err(Error::Embedding(
                 "no embedder configured; enable a fastembed-* feature or provide a custom EmbeddingEngine"
@@ -315,6 +324,27 @@ impl Qmd {
         self.embedder = Some(engine);
     }
 
+    /// Configure a lazy, reloadable [`Model2VecEmbedder`] backed by a local
+    /// model directory, returning the handle for chaining.
+    ///
+    /// Model weights stay unloaded until the first embed or vector query and
+    /// are released on [`Qmd::unload_models`] / [`Qmd::unload_embedder`], then
+    /// reloaded automatically on the next vector query.
+    #[cfg(feature = "model2vec")]
+    pub fn with_model2vec_dir(self, dir: impl AsRef<Path>) -> Result<Self> {
+        let embedder = Model2VecEmbedder::from_dir(dir)?;
+        Ok(self.with_embedder(Box::new(embedder)))
+    }
+
+    /// Replace the embedding engine with a lazy, reloadable
+    /// [`Model2VecEmbedder`] backed by a local model directory.
+    #[cfg(feature = "model2vec")]
+    pub fn set_model2vec_dir(&mut self, dir: impl AsRef<Path>) -> Result<()> {
+        let embedder = Model2VecEmbedder::from_dir(dir)?;
+        self.set_embedder(Box::new(embedder));
+        Ok(())
+    }
+
     /// Attach a custom reranking engine, returning the handle for chaining.
     #[must_use]
     pub fn with_reranker(mut self, engine: Box<dyn RerankingEngine>) -> Self {
@@ -327,10 +357,16 @@ impl Qmd {
         self.reranker = Some(engine);
     }
 
-    /// Whether an embedding engine is currently attached.
+    /// Whether an embedding engine currently has model weights loaded in memory.
+    ///
+    /// Returns `false` when no embedder is attached or when a lazy/reloadable
+    /// embedder (such as `Model2VecEmbedder`) has not yet loaded or has been
+    /// unloaded.
     #[must_use]
     pub fn is_embedder_loaded(&self) -> bool {
-        self.embedder.is_some()
+        self.embedder
+            .as_ref()
+            .is_some_and(|engine| engine.is_loaded())
     }
 
     /// Whether a reranking engine is currently attached.
@@ -339,15 +375,20 @@ impl Qmd {
         self.reranker.is_some()
     }
 
-    /// Drop the embedding engine, releasing its model memory.
+    /// Release the embedding engine's model memory.
     ///
-    /// With the default `fastembed` build the built-in model lazily
-    /// re-initializes on the next embedding call. A custom engine is gone for
-    /// good: re-attach one with [`Qmd::set_embedder`] before the next
-    /// embedding call, or that call will fall back to (or error without) the
-    /// built-in engine.
+    /// Reloadable engines (such as a directory-backed `Model2VecEmbedder`)
+    /// drop their resident weights while keeping their directory metadata
+    /// attached, so the next embedding or vector query reloads them
+    /// transparently. With the default `fastembed` build the built-in model
+    /// lazily re-initializes on the next embedding call. Non-reloadable custom
+    /// engines are dropped and must be re-attached with [`Qmd::set_embedder`].
     pub fn unload_embedder(&mut self) {
-        self.embedder = None;
+        if let Some(engine) = self.embedder.as_mut()
+            && !engine.unload()
+        {
+            self.embedder = None;
+        }
     }
 
     /// Drop the reranking engine, releasing its model memory.
@@ -359,19 +400,18 @@ impl Qmd {
         self.reranker = None;
     }
 
-    /// Drop both model engines, keeping the database handle and chunker.
+    /// Release both model engines' memory while keeping the database handle and
+    /// chunker.
     ///
     /// Intended for long-lived processes that want to release model memory
-    /// after an idle window without closing the index. On the next embedding
-    /// or reranking call the built-in models lazily re-initialize (with the
-    /// default `fastembed` build); custom engines are dropped and must be
-    /// re-attached. After unloading, the handle reports the default embedding
-    /// contract again: an index embedded under a custom contract will fail
-    /// fingerprint validation until a matching engine is re-attached, rather
-    /// than silently querying vectors under the wrong contract.
+    /// after an idle window without closing the index. Reloadable engines
+    /// (such as a directory-backed `Model2VecEmbedder`) drop their resident
+    /// weights and reload lazily on the next embedding or vector query. With
+    /// the default `fastembed` build the built-in models lazily re-initialize;
+    /// non-reloadable custom engines are dropped and must be re-attached.
     pub fn unload_models(&mut self) {
-        self.embedder = None;
-        self.reranker = None;
+        self.unload_embedder();
+        self.unload_reranker();
     }
 
     // ── Collection management ───────────────────────────────────────────

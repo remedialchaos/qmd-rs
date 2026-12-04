@@ -39,6 +39,11 @@ use qmd_rs::{
     Collection, DoctorCheckStatus, LlmConfig, LlmProvider, Qmd, parse_or_expand_query,
     parse_path_range, slice_body,
 };
+#[cfg(feature = "model2vec")]
+use qmd_rs::{
+    EmbeddingEngine as _, Model2VecEmbedder, chunk::DEFAULT_CHUNK_CHARS,
+    chunk::DEFAULT_OVERLAP_CHARS, embedding_fingerprint_for,
+};
 
 /// QMD — local search engine for markdown files.
 #[derive(Parser)]
@@ -48,8 +53,31 @@ struct Cli {
     #[arg(long, env = "QMD_INDEX")]
     index: Option<PathBuf>,
 
+    /// Path to a local Model2Vec model directory.
+    #[cfg(feature = "model2vec")]
+    #[arg(long, env = "QMD_MODEL2VEC_PATH")]
+    model2vec_path: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy)]
+struct CliContext<'a> {
+    index: &'a Path,
+    #[cfg(feature = "model2vec")]
+    model2vec_path: Option<&'a Path>,
+}
+
+impl CliContext<'_> {
+    fn open_with_embedder(self) -> qmd_rs::Result<Qmd> {
+        let qmd = Qmd::open(self.index)?;
+        #[cfg(feature = "model2vec")]
+        if let Some(dir) = self.model2vec_path {
+            return qmd.with_model2vec_dir(dir);
+        }
+        Ok(qmd)
+    }
 }
 
 #[derive(Subcommand)]
@@ -327,6 +355,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let index = resolve_index_path(cli.index.as_deref());
+    let ctx = CliContext {
+        index: &index,
+        #[cfg(feature = "model2vec")]
+        model2vec_path: cli.model2vec_path.as_deref(),
+    };
     let result = (|| {
         if cli.index.is_none()
             && !matches!(&cli.command, Command::Doctor { .. })
@@ -334,7 +367,7 @@ fn main() -> ExitCode {
         {
             errln!("notice: {notice}");
         }
-        run(&index, cli.command)
+        run(ctx, cli.command)
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -349,7 +382,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(index: &Path, command: Command) -> qmd_rs::Result<()> {
+fn run(ctx: CliContext<'_>, command: Command) -> qmd_rs::Result<()> {
+    let index = ctx.index;
     match command {
         Command::Collection { action } => cmd_collection(index, action),
         Command::Update { collection } => cmd_update(index, &collection),
@@ -357,7 +391,7 @@ fn run(index: &Path, command: Command) -> qmd_rs::Result<()> {
             force,
             batch,
             collection,
-        } => cmd_embed(index, force, batch, collection.as_deref()),
+        } => cmd_embed(ctx, force, batch, collection.as_deref()),
         Command::Search {
             query,
             limit,
@@ -369,7 +403,7 @@ fn run(index: &Path, command: Command) -> qmd_rs::Result<()> {
             all,
             min_score,
         } => cmd_search(
-            index,
+            ctx,
             &query,
             if all { usize::MAX / 2 } else { limit },
             offset,
@@ -389,7 +423,7 @@ fn run(index: &Path, command: Command) -> qmd_rs::Result<()> {
             all,
             min_score,
         } => cmd_vsearch(
-            index,
+            ctx,
             &query,
             if all { usize::MAX / 2 } else { limit },
             offset,
@@ -411,7 +445,7 @@ fn run(index: &Path, command: Command) -> qmd_rs::Result<()> {
             min_score,
             no_rerank,
         } => cmd_query(
-            index,
+            ctx,
             &query,
             if all { usize::MAX / 2 } else { limit },
             offset,
@@ -462,12 +496,21 @@ fn run(index: &Path, command: Command) -> qmd_rs::Result<()> {
             no_line_numbers,
             json,
         ),
-        Command::Status { json } => cmd_status(index, json),
-        Command::Doctor { json } => cmd_doctor(index, json),
+        Command::Status { json } => cmd_status(ctx, json),
+        Command::Doctor { json } => cmd_doctor(ctx, json),
         Command::Context { action } => cmd_context(index, action),
         Command::Cleanup => cmd_cleanup(index),
         Command::Vacuum => cmd_vacuum(index),
-        Command::Mcp => mcp::run_mcp(index),
+        Command::Mcp => {
+            #[cfg(feature = "model2vec")]
+            {
+                mcp::run_mcp_with_model2vec(index, ctx.model2vec_path)
+            }
+            #[cfg(not(feature = "model2vec"))]
+            {
+                mcp::run_mcp(index)
+            }
+        }
     }
 }
 
@@ -585,12 +628,12 @@ fn cmd_update(index: &Path, collections: &[String]) -> qmd_rs::Result<()> {
 }
 
 fn cmd_embed(
-    index: &Path,
+    ctx: CliContext<'_>,
     force: bool,
     batch: Option<usize>,
     collection: Option<&str>,
 ) -> qmd_rs::Result<()> {
-    let mut qmd = Qmd::open(index)?;
+    let mut qmd = ctx.open_with_embedder()?;
     if force {
         qmd.clear_embeddings()?;
         out!("cleared all embeddings");
@@ -625,7 +668,7 @@ fn embed_report(
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_search(
-    index: &Path,
+    ctx: CliContext<'_>,
     query: &str,
     limit: usize,
     offset: usize,
@@ -636,11 +679,11 @@ fn cmd_search(
     min_score: Option<f64>,
 ) -> qmd_rs::Result<()> {
     if hybrid {
-        let mut qmd = Qmd::open(index)?;
+        let mut qmd = ctx.open_with_embedder()?;
         let results = qmd.search_with_offset_in_collection(query, limit, offset, collection)?;
         print_search_results(&results, json, files, min_score)
     } else {
-        let qmd = Qmd::open(index)?;
+        let qmd = Qmd::open(ctx.index)?;
         let results = qmd.search_fts_with_offset_in_collection(query, limit, offset, collection)?;
         print_search_results(&results, json, files, min_score)
     }
@@ -648,7 +691,7 @@ fn cmd_search(
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_vsearch(
-    index: &Path,
+    ctx: CliContext<'_>,
     query: &str,
     limit: usize,
     offset: usize,
@@ -657,14 +700,14 @@ fn cmd_vsearch(
     files: bool,
     min_score: Option<f64>,
 ) -> qmd_rs::Result<()> {
-    let mut qmd = Qmd::open(index)?;
+    let mut qmd = ctx.open_with_embedder()?;
     let results = qmd.search_vec_with_offset_in_collection(query, limit, offset, collection)?;
     print_search_results(&results, json, files, min_score)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_query(
-    index: &Path,
+    ctx: CliContext<'_>,
     query: &str,
     limit: usize,
     offset: usize,
@@ -683,7 +726,7 @@ fn cmd_query(
     if let Some(m) = model {
         config.model = m.to_string();
     }
-    let mut qmd = Qmd::open(index)?;
+    let mut qmd = ctx.open_with_embedder()?;
     let results = qmd.query_with_options_with_offset_in_collection(
         query,
         limit,
@@ -884,8 +927,8 @@ fn cmd_multi_get(
     Ok(())
 }
 
-fn cmd_status(index: &Path, json: bool) -> qmd_rs::Result<()> {
-    let qmd = Qmd::open(index)?;
+fn cmd_status(ctx: CliContext<'_>, json: bool) -> qmd_rs::Result<()> {
+    let qmd = ctx.open_with_embedder()?;
     let s = qmd.status()?;
     if json {
         out!("{}", serde_json::to_string_pretty(&s)?);
@@ -911,8 +954,22 @@ fn cmd_status(index: &Path, json: bool) -> qmd_rs::Result<()> {
     Ok(())
 }
 
-fn cmd_doctor(index: &Path, json: bool) -> qmd_rs::Result<()> {
-    let report = Qmd::doctor(index)?;
+fn cmd_doctor(ctx: CliContext<'_>, json: bool) -> qmd_rs::Result<()> {
+    #[cfg(feature = "model2vec")]
+    let report = if let Some(dir) = ctx.model2vec_path {
+        let embedder = Model2VecEmbedder::from_dir(dir)?;
+        let fp = embedding_fingerprint_for(
+            embedder.model_id(),
+            embedder.dimensions(),
+            DEFAULT_CHUNK_CHARS,
+            DEFAULT_OVERLAP_CHARS,
+        );
+        Qmd::doctor_with_fingerprint(ctx.index, &fp, embedder.dimensions())?
+    } else {
+        Qmd::doctor(ctx.index)?
+    };
+    #[cfg(not(feature = "model2vec"))]
+    let report = Qmd::doctor(ctx.index)?;
     if json {
         out!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1209,5 +1266,97 @@ mod tests {
         } else {
             panic!("expected Command::Embed");
         }
+    }
+
+    #[cfg(feature = "model2vec")]
+    #[test]
+    fn cli_model2vec_path_embeds_searches_and_passes_doctor() {
+        let base = test_dir("model2vec-cli");
+        let _ = fs::remove_dir_all(&base);
+        let model_dir = base.join("tiny-cli-model");
+        let docs_dir = base.join("docs");
+        let index_path = base.join("index.sqlite");
+        fs::create_dir_all(&model_dir).expect("mkdir model");
+        fs::create_dir_all(&docs_dir).expect("mkdir docs");
+
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": { "type": "Lowercase" },
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "[UNK]": 0,
+                    "authentication": 1,
+                    "signin": 2,
+                    "database": 3
+                },
+                "unk_token": "[UNK]"
+            }
+        });
+        let raw_i8: [i8; 8] = [0, 0, 120, 0, 120, 0, 0, 120];
+        let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v.to_ne_bytes()[0]).collect();
+        let header = serde_json::to_vec(&serde_json::json!({
+            "embeddings": {
+                "dtype": "I8",
+                "shape": [4, 2],
+                "data_offsets": [0, raw_u8.len()]
+            }
+        }))
+        .expect("header");
+        let mut st_bytes = Vec::new();
+        st_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&header);
+        st_bytes.extend_from_slice(&raw_u8);
+
+        fs::write(
+            model_dir.join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer).expect("tok"),
+        )
+        .expect("write tok");
+        fs::write(model_dir.join("model.safetensors"), &st_bytes).expect("write st");
+        fs::write(model_dir.join("config.json"), br#"{"normalize": true}"#).expect("write cfg");
+
+        fs::write(docs_dir.join("auth.md"), "# Auth\nauthentication\n").expect("write auth");
+        fs::write(docs_dir.join("db.md"), "# DB\ndatabase\n").expect("write db");
+
+        let parsed = Cli::try_parse_from([
+            "qmd",
+            "--index",
+            index_path.to_str().expect("index utf8"),
+            "--model2vec-path",
+            model_dir.to_str().expect("model utf8"),
+            "embed",
+        ])
+        .expect("parse --model2vec-path");
+        assert_eq!(parsed.model2vec_path.as_deref(), Some(model_dir.as_path()));
+
+        let ctx = CliContext {
+            index: &index_path,
+            model2vec_path: parsed.model2vec_path.as_deref(),
+        };
+        cmd_collection(
+            &index_path,
+            CollectionAction::Add {
+                path: docs_dir,
+                name: "docs".into(),
+                pattern: "**/*.md".into(),
+            },
+        )
+        .expect("add collection");
+        cmd_update(&index_path, &[]).expect("update");
+        cmd_embed(ctx, false, None, None).expect("embed with model2vec");
+        cmd_doctor(ctx, true).expect("doctor validates model2vec fingerprint");
+
+        let mut qmd = ctx.open_with_embedder().expect("open");
+        let hits = qmd.search_vec("signin", 2).expect("vsearch");
+        assert_eq!(hits[0].doc.path, "auth.md");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

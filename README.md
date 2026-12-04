@@ -175,15 +175,85 @@ qmd mcp
 | `fastembed-static` | Yes | Statically bundles ONNX Runtime (`fastembed`) for local embeddings and cross-encoder reranking. |
 | `fastembed-dynamic` | No | Loads `libonnxruntime.so` dynamically at runtime instead of bundling it. Mutually exclusive with `fastembed-static` (enabling both is rejected at compile time). |
 | `llm` | Yes | Built-in HTTP LLM query expansion (`ureq`) for Ollama, OpenAI-compatible, and Anthropic endpoints. |
+| `model2vec` | No | Pure-Rust static embeddings via `model2vec-rs` (local files only, `int8`-quantized in memory, no ONNX Runtime or network dependencies). |
 
 To embed the pure-Rust SQLite + FTS5 + `sqlite-vec` core with zero ONNX or HTTP dependencies:
 
 ```toml
 [dependencies]
-qmd-rs = { version = "0.5", default-features = false }
+qmd-rs = { version = "0.6", default-features = false }
 ```
 
-Without a `fastembed-*` feature, BM25 (`search_fts`), direct ingestion, RRF fusion, and typed/heuristic query expansion work out of the box; vector indexing and semantic search require attaching a custom `EmbeddingEngine`, and hybrid search skips reranking cleanly when no `RerankingEngine` is attached. Without `llm`, `expand_query` falls back to heuristic expansion.
+Without a `fastembed-*` feature, BM25 (`search_fts`), direct ingestion, RRF fusion, and typed/heuristic query expansion work out of the box; vector indexing and semantic search require enabling `model2vec` or attaching a custom `EmbeddingEngine`, and hybrid search skips reranking cleanly when no `RerankingEngine` is attached. Without `llm`, `expand_query` falls back to heuristic expansion.
+
+### Pure-Rust `model2vec` backend (small-footprint hosts)
+
+Enable `model2vec` with `default-features = false` to get hybrid search (**BM25 + vector KNN + RRF fusion**, skipping cross-encoder reranking) with no ONNX Runtime, C regex library, or network client:
+
+```toml
+[dependencies]
+qmd-rs = { version = "0.6", default-features = false, features = ["model2vec"] }
+```
+
+#### Preparing local model files (no network downloads in `qmd-rs`)
+
+`qmd-rs` never downloads Model2Vec models. Place a local model directory on disk containing these three required files:
+
+- `config.json` (or `config_sentence_transformers.json`)
+- `tokenizer.json`
+- `model.safetensors`
+
+Recommended model: [`minishlab/potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M) (256 dimensions, MIT license). You can either download the repository files directly (`model.safetensors` is `f32` on Hugging Face; `qmd-rs` quantizes it to `int8` on load and drops the `f32` copy immediately) or export a pre-quantized `int8` copy once with Python `model2vec` (`quantize_to="int8"`), which keeps both disk size (~7.5 MB) and load-time peak memory minimal:
+
+```python
+from model2vec import StaticModel
+
+model = StaticModel.from_pretrained("minishlab/potion-base-8M")
+model.save_pretrained("./potion-base-8M-int8", quantize_to="int8")
+```
+
+#### Library lifecycle for long-running hosts
+
+`Model2VecEmbedder::from_dir` inspects only the small safetensors header at construction time (to validate the directory and discover dimensions) and defers loading weights until the first `embed()` or vector/hybrid query. Calling `unload_models()` drops the resident `int8` weights while keeping the directory metadata attached so a later query reloads transparently:
+
+```rust
+use qmd_rs::{Model2VecEmbedder, Qmd};
+
+let mut qmd = Qmd::open("./index.sqlite")?;
+qmd.set_embedder(Box::new(Model2VecEmbedder::from_dir("/path/to/potion-base-8M")?));
+assert!(!qmd.is_embedder_loaded()); // lazy until first embed or vector query
+
+// Load on demand, embed changed docs or run hybrid search (FTS + vector + RRF, no reranker)
+qmd.embed()?;
+let hits = qmd.search("how do I protect my server login credentials?", 5)?;
+
+// Release model RAM during idle windows; the next vector query reloads automatically
+qmd.unload_models();
+assert!(!qmd.is_embedder_loaded());
+```
+
+#### CLI usage & benchmark
+
+When built with `--features model2vec` (or `--no-default-features --features model2vec` for a lightweight CLI without ONNX Runtime), pass the model directory via `--model2vec-path` or `QMD_MODEL2VEC_PATH`:
+
+```bash
+export QMD_MODEL2VEC_PATH=/path/to/potion-base-8M
+qmd --index ./index.sqlite embed
+qmd --index ./index.sqlite query "how to rotate ssh keys"
+qmd --index ./index.sqlite doctor
+```
+
+To run the end-to-end `potion-base-8M` memory and latency benchmark (excluded from `cargo test`):
+
+```bash
+cargo run --release -p qmd-rs --no-default-features --features model2vec \
+  --example model2vec_bench -- /path/to/potion-base-8M
+```
+
+#### Third-party licenses (`model2vec` feature)
+
+- **`model2vec-rs` (0.5.1):** MIT License (`Copyright (c) 2025 The Minish Lab`). Crates.io displays "non-standard" solely because the crate's `Cargo.toml` uses `license-file = "LICENSE"` instead of an SPDX `license` string; the published `LICENSE` file is standard MIT.
+- **`minishlab/potion-base-8M` weights:** MIT License.
 
 ### Opening indexes, direct records, and transactions
 

@@ -2,7 +2,12 @@
 //!
 //! [`EmbeddingEngine`] and the fingerprint helpers are always available. The
 //! concrete fastembed-backed `Embedder` is compiled only when a
-//! `fastembed-*` feature is enabled.
+//! `fastembed-*` feature is enabled, and the pure-Rust local
+//! `Model2VecEmbedder` is compiled only when the `model2vec` feature is
+//! enabled.
+
+#[cfg(feature = "model2vec")]
+pub use crate::model2vec::Model2VecEmbedder;
 
 #[cfg(feature = "fastembed")]
 use fastembed::{EmbeddingModel, InitOptions, ModelTrait, TextEmbedding};
@@ -117,6 +122,26 @@ pub trait EmbeddingEngine: Send {
     /// Vector width this engine produces.
     fn dimensions(&self) -> usize {
         DEFAULT_EMBEDDING_DIMS
+    }
+
+    /// Whether model weights are currently resident in memory.
+    ///
+    /// Eager engines return `true` (the default). Lazy, reloadable engines
+    /// such as `Model2VecEmbedder` return `false` before first use and after
+    /// [`unload`](Self::unload).
+    fn is_loaded(&self) -> bool {
+        true
+    }
+
+    /// Release resident model weights in place when the engine can reload
+    /// itself lazily on the next embedding call.
+    ///
+    /// Return `true` to keep the lightweight engine handle attached so the
+    /// next embed or vector query reloads it transparently. Return `false`
+    /// (the default) for non-reloadable engines, signaling callers such as
+    /// [`crate::Qmd::unload_embedder`] to drop the engine entirely.
+    fn unload(&mut self) -> bool {
+        false
     }
 }
 

@@ -16,9 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-qmd-rs = { workspace = true }
+qmd-rs = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+default = ["qmd-rs/default"]
+model2vec = ["qmd-rs/model2vec"]
 
 [lints]
 workspace = true
