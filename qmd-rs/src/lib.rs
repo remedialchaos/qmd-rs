@@ -38,6 +38,8 @@ pub mod db;
 pub mod embed;
 pub mod error;
 pub mod llm;
+#[cfg(feature = "model2vec")]
+mod model2vec;
 pub mod qmd;
 pub mod rerank;
 pub mod search;
@@ -47,6 +49,8 @@ pub use db::{
     DocumentSummary, EmbeddingCompatibility, IndexStatus, OpenOptions, SearchResult, SearchSource,
     hash_content,
 };
+#[cfg(feature = "model2vec")]
+pub use embed::Model2VecEmbedder;
 pub use embed::{EmbeddingEngine, embedding_fingerprint_for};
 pub use error::{Error, Result};
 pub use llm::{LlmConfig, LlmProvider, expand_query, parse_or_expand_query};

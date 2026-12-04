@@ -18,6 +18,7 @@ path = "src/lib.rs"
 fastembed = { workspace = true, optional = true }
 globset.workspace = true
 ignore.workspace = true
+model2vec-rs = { workspace = true, optional = true }
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -25,6 +26,7 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlite-vec.workspace = true
 thiserror.workspace = true
+tokenizers = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 zerocopy.workspace = true
 
@@ -52,6 +54,13 @@ fastembed-dynamic = [
 # Anthropic). Typed-prefix input and heuristic expansion stay available
 # without it.
 llm = ["dep:ureq"]
+# Pure-Rust static embeddings via model2vec-rs (local model files only,
+# int8-quantized in memory, no ONNX Runtime or network dependencies).
+model2vec = ["dep:model2vec-rs", "dep:tokenizers"]
+
+[[example]]
+name = "model2vec_bench"
+required-features = ["model2vec"]
 
 [lints]
 workspace = true

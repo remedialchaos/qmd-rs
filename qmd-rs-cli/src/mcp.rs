@@ -45,7 +45,26 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
+#[derive(Clone, Copy)]
+struct McpContext<'a> {
+    index: &'a Path,
+    #[cfg(feature = "model2vec")]
+    model2vec_path: Option<&'a Path>,
+}
+
+impl McpContext<'_> {
+    fn open_with_embedder(self) -> Result<Qmd, String> {
+        let qmd = Qmd::open(self.index).map_err(|e| e.to_string())?;
+        #[cfg(feature = "model2vec")]
+        if let Some(dir) = self.model2vec_path {
+            return qmd.with_model2vec_dir(dir).map_err(|e| e.to_string());
+        }
+        Ok(qmd)
+    }
+}
+
 /// Run the stdio MCP server loop.
+#[cfg(not(feature = "model2vec"))]
 pub fn run_mcp(index: &Path) -> qmd_rs::Result<()> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -55,9 +74,44 @@ pub fn run_mcp(index: &Path) -> qmd_rs::Result<()> {
     run_mcp_io(index, &mut reader, &mut writer)
 }
 
+/// Run the stdio MCP server loop with an optional Model2Vec model directory.
+#[cfg(feature = "model2vec")]
+pub fn run_mcp_with_model2vec(index: &Path, model2vec_path: Option<&Path>) -> qmd_rs::Result<()> {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+
+    run_mcp_io_with_context(
+        McpContext {
+            index,
+            model2vec_path,
+        },
+        &mut reader,
+        &mut writer,
+    )
+}
+
 /// Process JSON-RPC messages from a buffered reader and write responses to a writer.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_mcp_io<R: BufRead, W: Write>(
     index: &Path,
+    reader: &mut R,
+    writer: &mut W,
+) -> qmd_rs::Result<()> {
+    run_mcp_io_with_context(
+        McpContext {
+            index,
+            #[cfg(feature = "model2vec")]
+            model2vec_path: None,
+        },
+        reader,
+        writer,
+    )
+}
+
+fn run_mcp_io_with_context<R: BufRead, W: Write>(
+    ctx: McpContext<'_>,
     reader: &mut R,
     writer: &mut W,
 ) -> qmd_rs::Result<()> {
@@ -70,7 +124,7 @@ pub fn run_mcp_io<R: BufRead, W: Write>(
         }
 
         if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            if let Some(resp) = handle_request(index, req) {
+            if let Some(resp) = handle_request(ctx, req) {
                 let serialized = serde_json::to_string(&resp)?;
                 writer.write_all(serialized.as_bytes())?;
                 writer.write_all(b"\n")?;
@@ -98,7 +152,7 @@ pub fn run_mcp_io<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn handle_request(index: &Path, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+fn handle_request(ctx: McpContext<'_>, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
     let id = req.id.unwrap_or(Value::Null);
 
     // Notifications (no ID) that need no response
@@ -151,7 +205,7 @@ fn handle_request(index: &Path, req: JsonRpcRequest) -> Option<JsonRpcResponse> 
         },
         "tools/call" => {
             let params = req.params.unwrap_or(Value::Null);
-            let result = handle_tool_call(index, &params);
+            let result = handle_tool_call(ctx, &params);
             JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
@@ -268,7 +322,7 @@ fn tools_list() -> Value {
     ])
 }
 
-fn handle_tool_call(index: &Path, params: &Value) -> Value {
+fn handle_tool_call(ctx: McpContext<'_>, params: &Value) -> Value {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -276,12 +330,12 @@ fn handle_tool_call(index: &Path, params: &Value) -> Value {
     let args = params.get("arguments").unwrap_or(&Value::Null);
 
     let result = match name {
-        "query" => tool_query(index, args),
-        "get" => tool_get(index, args),
-        "multi_get" | "multi-get" => tool_multi_get(index, args),
-        "search" => tool_search(index, args),
-        "vsearch" => tool_vsearch(index, args),
-        "status" => tool_status(index),
+        "query" => tool_query(ctx, args),
+        "get" => tool_get(ctx.index, args),
+        "multi_get" | "multi-get" => tool_multi_get(ctx.index, args),
+        "search" => tool_search(ctx.index, args),
+        "vsearch" => tool_vsearch(ctx, args),
+        "status" => tool_status(ctx),
         _ => Err(format!("Unknown tool: {name}")),
     };
 
@@ -307,7 +361,7 @@ fn handle_tool_call(index: &Path, params: &Value) -> Value {
     }
 }
 
-fn tool_query(index: &Path, args: &Value) -> Result<String, String> {
+fn tool_query(ctx: McpContext<'_>, args: &Value) -> Result<String, String> {
     let query_str = args
         .get("query")
         .and_then(Value::as_str)
@@ -347,7 +401,7 @@ fn tool_query(index: &Path, args: &Value) -> Result<String, String> {
             Vec::new()
         };
 
-    let mut qmd = Qmd::open(index).map_err(|e| e.to_string())?;
+    let mut qmd = ctx.open_with_embedder()?;
 
     let mut queries = Vec::new();
     let root_query = query_str.unwrap_or("").to_string();
@@ -579,7 +633,7 @@ fn tool_search(index: &Path, args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-fn tool_vsearch(index: &Path, args: &Value) -> Result<String, String> {
+fn tool_vsearch(ctx: McpContext<'_>, args: &Value) -> Result<String, String> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -596,7 +650,7 @@ fn tool_vsearch(index: &Path, args: &Value) -> Result<String, String> {
         .and_then(Value::as_f64);
     let files = args.get("files").and_then(Value::as_bool).unwrap_or(false);
 
-    let mut qmd = Qmd::open(index).map_err(|e| e.to_string())?;
+    let mut qmd = ctx.open_with_embedder()?;
     let mut results = qmd
         .search_vec_with_offset_in_collection(query, limit, 0, collection)
         .map_err(|e| e.to_string())?;
@@ -633,8 +687,8 @@ fn tool_vsearch(index: &Path, args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-fn tool_status(index: &Path) -> Result<String, String> {
-    let qmd = Qmd::open(index).map_err(|e| e.to_string())?;
+fn tool_status(ctx: McpContext<'_>) -> Result<String, String> {
+    let qmd = ctx.open_with_embedder()?;
     let status = qmd.status().map_err(|e| e.to_string())?;
 
     let mut out = format!(
@@ -747,7 +801,67 @@ mod tests {
         let mut reader = Cursor::new(input);
         let mut writer = Vec::new();
 
-        run_mcp_io(&db_path, &mut reader, &mut writer).expect("mcp loop");
+        #[cfg(all(feature = "model2vec", not(feature = "default")))]
+        {
+            let model_dir = temp.join("tiny-mcp-model");
+            std::fs::create_dir_all(&model_dir).expect("mkdir model");
+            let tokenizer = serde_json::json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": { "type": "Lowercase" },
+                "pre_tokenizer": { "type": "Whitespace" },
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": {
+                        "[UNK]": 0,
+                        "search": 1,
+                        "welcome": 2,
+                        "introduction": 3
+                    },
+                    "unk_token": "[UNK]"
+                }
+            });
+            let raw_i8: [i8; 8] = [0, 0, 120, 0, 120, 0, 0, 120];
+            let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v.to_ne_bytes()[0]).collect();
+            let header = serde_json::to_vec(&serde_json::json!({
+                "embeddings": {
+                    "dtype": "I8",
+                    "shape": [4, 2],
+                    "data_offsets": [0, raw_u8.len()]
+                }
+            }))
+            .expect("header");
+            let mut st_bytes = Vec::new();
+            st_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            st_bytes.extend_from_slice(&header);
+            st_bytes.extend_from_slice(&raw_u8);
+            std::fs::write(
+                model_dir.join("tokenizer.json"),
+                serde_json::to_vec(&tokenizer).expect("tok"),
+            )
+            .expect("write tok");
+            std::fs::write(model_dir.join("model.safetensors"), &st_bytes).expect("write st");
+            std::fs::write(model_dir.join("config.json"), br#"{"normalize": true}"#)
+                .expect("write cfg");
+
+            run_mcp_io_with_context(
+                McpContext {
+                    index: &db_path,
+                    model2vec_path: Some(&model_dir),
+                },
+                &mut reader,
+                &mut writer,
+            )
+            .expect("mcp loop");
+        }
+        #[cfg(any(feature = "default", not(feature = "model2vec")))]
+        {
+            run_mcp_io(&db_path, &mut reader, &mut writer).expect("mcp loop");
+        }
 
         let output = String::from_utf8(writer).expect("utf8");
         let lines: Vec<&str> = output.lines().collect();
@@ -785,11 +899,22 @@ mod tests {
         // Query
         let query_resp: Value = serde_json::from_str(lines[3]).expect("query json");
         assert_eq!(query_resp["id"], 4);
-        assert_eq!(query_resp["result"]["isError"], false);
-        let query_text = query_resp["result"]["content"][0]["text"]
-            .as_str()
-            .expect("text");
-        assert!(query_text.contains("Found 1 results"));
+        #[cfg(any(feature = "default", feature = "model2vec"))]
+        {
+            assert_eq!(query_resp["result"]["isError"], false);
+            let query_text = query_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text");
+            assert!(query_text.contains("Found 1 results"));
+        }
+        #[cfg(all(not(feature = "default"), not(feature = "model2vec")))]
+        {
+            assert_eq!(query_resp["result"]["isError"], true);
+            let query_text = query_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text");
+            assert!(query_text.contains("no embedder configured"));
+        }
 
         // Multi-get
         let multi_resp: Value = serde_json::from_str(lines[4]).expect("multi json");

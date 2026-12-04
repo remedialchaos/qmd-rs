@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/remedialchaos/qmd-rs"
 
 [workspace.dependencies]
-qmd-rs = { version = "0.6", path = "qmd-rs" }
+qmd-rs = { version = "0.6", path = "qmd-rs", default-features = false }
 
 clap = { version = "4.6.0", features = ["derive", "env"] }
 # Keep TLS in the Rust dependency graph rather than linking to system OpenSSL.
@@ -19,6 +19,7 @@ clap = { version = "4.6.0", features = ["derive", "env"] }
 fastembed = { version = "5.13", default-features = false }
 globset = "0.4"
 ignore = "0.4"
+model2vec-rs = { version = "0.5.1", default-features = false, features = ["fancy-regex", "local-only"] }
 regex = "1.12.3"
 rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -26,6 +27,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 sqlite-vec = "0.1"
 thiserror = "2.0"
+tokenizers = { version = "0.21", default-features = false }
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 zerocopy = "0.8.47"
 
