@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="580" height="46" viewBox="0 0 580 46" role="img" aria-labelledby="title">
+  <title id="title">Rust 98.0%, PowerShell 0.8%, Shell 0.7%, Makefile 0.4%</title>
+  <style>
+    text { font: 14px sans-serif; fill: #24292f }
+    @media (prefers-color-scheme: dark) { text { fill: #e6edf3 } }
+  </style>
+  <clipPath id="bar"><rect width="580" height="10" rx="5"/></clipPath>
+  <g clip-path="url(#bar)">
+    <rect width="569" height="10" fill="#dea584"/>
+    <rect x="569" width="5" height="10" fill="#012456"/>
+    <rect x="574" width="4" height="10" fill="#89e051"/>
+    <rect x="578" width="2" height="10" fill="#427819"/>
+  </g>
+  <circle cx="5" cy="33" r="5" fill="#dea584"/><text x="16" y="38">Rust 98.0%</text>
+  <circle cx="123" cy="33" r="5" fill="#012456"/><text x="134" y="38">PowerShell 0.8%</text>
+  <circle cx="281" cy="33" r="5" fill="#89e051"/><text x="292" y="38">Shell 0.7%</text>
+  <circle cx="399" cy="33" r="5" fill="#427819"/><text x="410" y="38">Makefile 0.4%</text>
+</svg>

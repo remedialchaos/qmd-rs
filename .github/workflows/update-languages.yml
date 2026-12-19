@@ -1,0 +1,192 @@
+name: Update language statistics bar
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'languages.svg'
+      - 'README.md'
+      - '**/*.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-languages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update-languages:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Regenerate languages.svg and README.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          import pathlib
+          import re
+          import urllib.request
+
+          COLORS = {
+              "Rust": "#dea584",
+              "Python": "#3572a5",
+              "Shell": "#89e051",
+              "TypeScript": "#3178c6",
+              "JavaScript": "#f1e05a",
+              "HTML": "#e34c26",
+              "CSS": "#663399",
+              "Swift": "#f05138",
+              "C": "#555555",
+              "C++": "#f34b7d",
+              "Java": "#b07219",
+              "Makefile": "#427819",
+              "PowerShell": "#012456",
+              "Dockerfile": "#384d54",
+              "Go": "#00add8",
+              "Ruby": "#701516",
+              "Kotlin": "#a97bff",
+              "Objective-C": "#438eff",
+              "Jinja": "#a52a22",
+              "Nix": "#7e7eff",
+              "Lua": "#000080",
+              "Zig": "#ec915c",
+              "HCL": "#844fba",
+              "Batchfile": "#c1f12e",
+              "TeX": "#3d6117",
+              "SCSS": "#c6538c",
+              "Vue": "#41b883",
+              "Svelte": "#ff3e00",
+              "Other": "#8b949e",
+          }
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/languages",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "update-languages-workflow",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              raw_langs = json.loads(resp.read().decode("utf-8"))
+
+          total = sum(v for v in raw_langs.values() if v > 0)
+          if total <= 0:
+              raise SystemExit(0)
+
+          items = sorted(
+              ((k, v) for k, v in raw_langs.items() if v > 0),
+              key=lambda kv: (-kv[1], kv[0]),
+          )
+          kept = []
+          other_bytes = 0
+          for idx, (lang, count) in enumerate(items):
+              pct = count * 100.0 / total
+              if idx < 5 and (pct >= 0.5 or idx == 0 or len(items) <= 4):
+                  kept.append((lang, count))
+              else:
+                  other_bytes += count
+          if other_bytes > 0 and (other_bytes * 100.0 / total) >= 0.1:
+              kept.append(("Other", other_bytes))
+
+          entries = []
+          for lang, count in kept:
+              pct = round(count * 100.0 / total, 1)
+              if pct == 0.0 and len(kept) == 1:
+                  pct = 100.0
+              entries.append((lang, pct, COLORS.get(lang, "#8b949e")))
+
+          width = 580
+          title = ", ".join(f"{lang} {pct:.1f}%" for lang, pct, _ in entries)
+          total_pct = sum(pct for _, pct, _ in entries) or 100.0
+          raw_widths = [max(2, round(width * pct / total_pct)) for _, pct, _ in entries]
+          diff = width - sum(raw_widths)
+          if diff != 0:
+              max_idx = max(range(len(raw_widths)), key=lambda i: raw_widths[i])
+              raw_widths[max_idx] = max(2, raw_widths[max_idx] + diff)
+
+          bar_rects = []
+          x = 0
+          for (_, _, color), seg_w in zip(entries, raw_widths):
+              if x == 0:
+                  bar_rects.append(f'    <rect width="{seg_w}" height="10" fill="{color}"/>')
+              else:
+                  bar_rects.append(f'    <rect x="{x}" width="{seg_w}" height="10" fill="{color}"/>')
+              x += seg_w
+
+          legend_lines = []
+          cur_x = 0
+          row = 0
+          for lang, pct, color in entries:
+              label = f"{lang} {pct:.1f}%"
+              est_w = 16 + int(len(label) * 8.2) + 20
+              if cur_x > 0 and cur_x + est_w > width:
+                  row += 1
+                  cur_x = 0
+              cy = 33 + row * 24
+              ty = 38 + row * 24
+              legend_lines.append(
+                  f'  <circle cx="{cur_x + 5}" cy="{cy}" r="5" fill="{color}"/>'
+                  f'<text x="{cur_x + 16}" y="{ty}">{html.escape(label)}</text>'
+              )
+              cur_x += est_w
+
+          height = 46 + row * 24
+          svg = (
+              f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+              f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title">\n'
+              f'  <title id="title">{html.escape(title)}</title>\n'
+              f"  <style>\n"
+              f"    text {{ font: 14px sans-serif; fill: #24292f }}\n"
+              f"    @media (prefers-color-scheme: dark) {{ text {{ fill: #e6edf3 }} }}\n"
+              f"  </style>\n"
+              f'  <clipPath id="bar"><rect width="{width}" height="10" rx="5"/></clipPath>\n'
+              f'  <g clip-path="url(#bar)">\n'
+              + "\n".join(bar_rects)
+              + "\n  </g>\n"
+              + "\n".join(legend_lines)
+              + "\n</svg>\n"
+          )
+          pathlib.Path("languages.svg").write_text(svg, encoding="utf-8")
+
+          readme = pathlib.Path("README.md")
+          if readme.exists():
+              start = "<!-- languages-bar:start -->"
+              end = "<!-- languages-bar:end -->"
+              text = readme.read_text(encoding="utf-8")
+              block = f"{start}\n![{title}](languages.svg)\n{end}"
+              if start in text and end in text:
+                  new_text = re.sub(
+                      re.escape(start) + r".*?" + re.escape(end),
+                      block,
+                      text,
+                      flags=re.DOTALL,
+                  )
+                  readme.write_text(new_text, encoding="utf-8")
+          PY
+
+      - name: Commit and push if changed
+        run: |
+          if git diff --quiet -- languages.svg README.md; then
+            echo "No language statistics changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add languages.svg README.md
+          git commit -m "docs(readme): update language statistics bar [skip ci]"
+          git push

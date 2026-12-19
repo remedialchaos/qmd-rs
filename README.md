@@ -318,3 +318,9 @@ Licensed under either of:
 at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project shall be dual-licensed as above, without any additional terms or conditions.
+
+## Languages
+
+<!-- languages-bar:start -->
+![Rust 98.0%, PowerShell 0.8%, Shell 0.7%, Makefile 0.4%](languages.svg)
+<!-- languages-bar:end -->
