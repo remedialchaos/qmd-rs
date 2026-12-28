@@ -146,3 +146,63 @@ fn public_fts_search_paginates_without_duplicates_and_empties_out_of_range() {
 
     std::fs::remove_dir_all(corpus).unwrap();
 }
+
+#[cfg(feature = "bundled-models")]
+#[test]
+fn bundled_models_hybrid_rerank_meets_thresholds_and_reloads_lazily() {
+    let corpus =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/retrieval-quality/corpus");
+    let judgments: Vec<Judgment> = serde_json::from_str(JUDGMENTS).unwrap();
+    let mut qmd = Qmd::open_memory().unwrap().with_bundled_models().unwrap();
+    assert!(!qmd.is_embedder_loaded());
+    assert!(!qmd.is_reranker_loaded());
+
+    qmd.register_collection(&Collection::new("quality", corpus.to_string_lossy()))
+        .unwrap();
+    let update = qmd.update(None).unwrap();
+    assert!(update.failures.is_empty());
+
+    let embed = qmd.embed().unwrap();
+    assert!(embed.chunks > 0);
+    assert!(qmd.is_embedder_loaded());
+    assert!(!qmd.is_reranker_loaded());
+
+    let mut mrr_sum = 0.0;
+    let mut recall_sum = 0.0;
+    let mut ndcg_sum = 0.0;
+    for judgment in &judgments {
+        let ranked: Vec<String> = qmd
+            .search(&judgment.query, 3)
+            .unwrap()
+            .iter()
+            .map(|result| result.doc.display_path())
+            .collect();
+        mrr_sum += reciprocal_rank(&ranked, &judgment.relevance);
+        recall_sum += recall_at(&ranked, &judgment.relevance, 3);
+        ndcg_sum += ndcg_at(&ranked, &judgment.relevance, 3);
+    }
+    assert!(qmd.is_reranker_loaded());
+
+    let count = judgments.len() as f64;
+    let (mrr, recall, ndcg) = (mrr_sum / count, recall_sum / count, ndcg_sum / count);
+    assert!(mrr >= 1.0, "bundled hybrid+rerank MRR regression: {mrr:.3}");
+    assert!(
+        recall >= 0.83,
+        "bundled hybrid+rerank Recall@3 regression: {recall:.3}"
+    );
+    assert!(
+        ndcg >= 0.85,
+        "bundled hybrid+rerank nDCG@3 regression: {ndcg:.3}"
+    );
+
+    // Unload releases resident weights, then a follow-up query reloads both
+    // bundled engines transparently.
+    qmd.unload_models();
+    assert!(!qmd.is_embedder_loaded());
+    assert!(!qmd.is_reranker_loaded());
+
+    let hits = qmd.search(&judgments[0].query, 3).unwrap();
+    assert!(!hits.is_empty());
+    assert!(qmd.is_embedder_loaded());
+    assert!(qmd.is_reranker_loaded());
+}

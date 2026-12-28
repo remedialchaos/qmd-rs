@@ -58,6 +58,11 @@ struct Cli {
     #[arg(long, env = "QMD_MODEL2VEC_PATH")]
     model2vec_path: Option<PathBuf>,
 
+    /// Path to a local pure-Rust BERT cross-encoder reranker directory.
+    #[cfg(feature = "pure-rerank")]
+    #[arg(long, env = "QMD_RERANKER_PATH")]
+    reranker_path: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -67,14 +72,25 @@ struct CliContext<'a> {
     index: &'a Path,
     #[cfg(feature = "model2vec")]
     model2vec_path: Option<&'a Path>,
+    #[cfg(feature = "pure-rerank")]
+    reranker_path: Option<&'a Path>,
 }
 
 impl CliContext<'_> {
     fn open_with_embedder(self) -> qmd_rs::Result<Qmd> {
-        let qmd = Qmd::open(self.index)?;
+        #[allow(unused_mut)]
+        let mut qmd = Qmd::open(self.index)?;
+        #[cfg(feature = "bundled-models")]
+        {
+            qmd = qmd.with_bundled_models()?;
+        }
         #[cfg(feature = "model2vec")]
         if let Some(dir) = self.model2vec_path {
-            return qmd.with_model2vec_dir(dir);
+            qmd = qmd.with_model2vec_dir(dir)?;
+        }
+        #[cfg(feature = "pure-rerank")]
+        if let Some(dir) = self.reranker_path {
+            qmd = qmd.with_bert_reranker_dir(dir)?;
         }
         Ok(qmd)
     }
@@ -359,6 +375,8 @@ fn main() -> ExitCode {
         index: &index,
         #[cfg(feature = "model2vec")]
         model2vec_path: cli.model2vec_path.as_deref(),
+        #[cfg(feature = "pure-rerank")]
+        reranker_path: cli.reranker_path.as_deref(),
     };
     let result = (|| {
         if cli.index.is_none()
@@ -502,11 +520,19 @@ fn run(ctx: CliContext<'_>, command: Command) -> qmd_rs::Result<()> {
         Command::Cleanup => cmd_cleanup(index),
         Command::Vacuum => cmd_vacuum(index),
         Command::Mcp => {
-            #[cfg(feature = "model2vec")]
+            #[cfg(all(feature = "model2vec", feature = "pure-rerank"))]
+            {
+                mcp::run_mcp_with_models(index, ctx.model2vec_path, ctx.reranker_path)
+            }
+            #[cfg(all(feature = "model2vec", not(feature = "pure-rerank")))]
             {
                 mcp::run_mcp_with_model2vec(index, ctx.model2vec_path)
             }
-            #[cfg(not(feature = "model2vec"))]
+            #[cfg(all(not(feature = "model2vec"), feature = "pure-rerank"))]
+            {
+                mcp::run_mcp_with_reranker(index, ctx.reranker_path)
+            }
+            #[cfg(all(not(feature = "model2vec"), not(feature = "pure-rerank")))]
             {
                 mcp::run_mcp(index)
             }
@@ -966,7 +992,21 @@ fn cmd_doctor(ctx: CliContext<'_>, json: bool) -> qmd_rs::Result<()> {
         );
         Qmd::doctor_with_fingerprint(ctx.index, &fp, embedder.dimensions())?
     } else {
-        Qmd::doctor(ctx.index)?
+        #[cfg(feature = "bundled-models")]
+        {
+            let embedder = qmd_rs::bundled::bundled_embedder()?;
+            let fp = embedding_fingerprint_for(
+                embedder.model_id(),
+                embedder.dimensions(),
+                DEFAULT_CHUNK_CHARS,
+                DEFAULT_OVERLAP_CHARS,
+            );
+            Qmd::doctor_with_fingerprint(ctx.index, &fp, embedder.dimensions())?
+        }
+        #[cfg(not(feature = "bundled-models"))]
+        {
+            Qmd::doctor(ctx.index)?
+        }
     };
     #[cfg(not(feature = "model2vec"))]
     let report = Qmd::doctor(ctx.index)?;
@@ -1339,6 +1379,8 @@ mod tests {
         let ctx = CliContext {
             index: &index_path,
             model2vec_path: parsed.model2vec_path.as_deref(),
+            #[cfg(feature = "pure-rerank")]
+            reranker_path: None,
         };
         cmd_collection(
             &index_path,

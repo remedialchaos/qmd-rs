@@ -176,6 +176,8 @@ qmd mcp
 | `fastembed-dynamic` | No | Loads `libonnxruntime.so` dynamically at runtime instead of bundling it. Mutually exclusive with `fastembed-static` (enabling both is rejected at compile time). |
 | `llm` | Yes | Built-in HTTP LLM query expansion (`ureq`) for Ollama, OpenAI-compatible, and Anthropic endpoints. |
 | `model2vec` | No | Pure-Rust static embeddings via `model2vec-rs` (local files only, `int8`-quantized in memory, no ONNX Runtime or network dependencies). |
+| `pure-rerank` | No | Pure-Rust BERT cross-encoder reranker (`BertReranker`, `F32` or per-row `I8` safetensors, zero ONNX Runtime or C++). |
+| `bundled-models` | No | Opt-in compile-time bundling of `model2vec` (`potion-base-8M` `int8`) and `pure-rerank` (`ms-marco-MiniLM-L-6-v2` per-row `int8`) via `QMD_BUNDLED_MODELS_DIR` for a self-contained single binary with zero external model files at runtime. |
 
 To embed the pure-Rust SQLite + FTS5 + `sqlite-vec` core with zero ONNX or HTTP dependencies:
 
@@ -184,7 +186,7 @@ To embed the pure-Rust SQLite + FTS5 + `sqlite-vec` core with zero ONNX or HTTP 
 qmd-rs = { version = "0.6", default-features = false }
 ```
 
-Without a `fastembed-*` feature, BM25 (`search_fts`), direct ingestion, RRF fusion, and typed/heuristic query expansion work out of the box; vector indexing and semantic search require enabling `model2vec` or attaching a custom `EmbeddingEngine`, and hybrid search skips reranking cleanly when no `RerankingEngine` is attached. Without `llm`, `expand_query` falls back to heuristic expansion.
+Without a `fastembed-*` feature, BM25 (`search_fts`), direct ingestion, RRF fusion, and typed/heuristic query expansion work out of the box. For local semantic search and reranking without ONNX Runtime, enable `model2vec` (static `int8` embeddings), `pure-rerank` (pure-Rust BERT cross-encoder), or `bundled-models` (both embedded at compile time), or attach a custom `EmbeddingEngine` / `RerankingEngine`. Hybrid search skips reranking cleanly when no `RerankingEngine` is attached, and without `llm`, `expand_query` falls back to heuristic expansion.
 
 ### Pure-Rust `model2vec` backend (small-footprint hosts)
 
@@ -255,6 +257,54 @@ cargo run --release -p qmd-rs --no-default-features --features model2vec \
 - **`model2vec-rs` (0.5.1):** MIT License (`Copyright (c) 2025 The Minish Lab`). Crates.io displays "non-standard" solely because the crate's `Cargo.toml` uses `license-file = "LICENSE"` instead of an SPDX `license` string; the published `LICENSE` file is standard MIT.
 - **`minishlab/potion-base-8M` weights:** MIT License.
 
+### Self-contained single binary (`bundled-models`, pure-Rust embedder + cross-encoder reranker)
+
+To build a single executable with **offline hybrid search + English cross-encoder reranking** and **zero ONNX Runtime, zero C++, and zero external model files at runtime**:
+
+```bash
+# 1. Download and quantize potion-base-8M (~7.9 MB) + ms-marco-MiniLM-L-6-v2 (~24 MB)
+#    (uses Python stdlib only; no pip dependencies required)
+python3 scripts/prepare_bundled_models.py --out /var/tmp/qmd-bundled-models
+
+# 2. Build the self-contained single binary (~38 MB stripped LTO)
+QMD_BUNDLED_MODELS_DIR=/var/tmp/qmd-bundled-models \
+  cargo build --release -p qmd-rs-cli --no-default-features --features bundled-models
+
+# Optional: fully static Linux binary (~39 MB static-pie, zero shared libraries;
+# requires musl-tools + `rustup target add x86_64-unknown-linux-musl`)
+QMD_BUNDLED_MODELS_DIR=/var/tmp/qmd-bundled-models \
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CFLAGS_x86_64_unknown_linux_musl="-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t" \
+CXX_x86_64_unknown_linux_musl=g++ \
+  cargo build --release -p qmd-rs-cli --no-default-features --features bundled-models \
+  --target x86_64-unknown-linux-musl
+```
+
+When built with `bundled-models`, `qmd` runs `embed`, `vsearch`, `query`, `doctor`, and `mcp` with zero model flags or environment variables:
+
+```rust
+use qmd_rs::Qmd;
+
+let mut qmd = Qmd::open("./index.sqlite")?.with_bundled_models()?;
+assert!(!qmd.is_embedder_loaded()); // lazy until first embed or vector query
+assert!(!qmd.is_reranker_loaded()); // lazy until first hybrid rerank
+
+qmd.embed()?;
+let hits = qmd.search("how does ownership work?", 5)?;
+
+// Release resident weights during idle windows; subsequent queries reload automatically
+qmd.unload_models();
+```
+
+You can also use the pure-Rust BERT cross-encoder (`pure-rerank`) without compile-time bundling by passing `--reranker-path <DIR>` / `QMD_RERANKER_PATH` to the CLI (or `Qmd::with_bert_reranker_dir` / `BertReranker::from_dir` in Rust). Both `F32` and per-row `I8` safetensors checkpoints are supported.
+
+> **Switching from default ONNX embeddings:** The default `fastembed` build uses 384-dim `AllMiniLML6V2`, while `bundled-models` uses 256-dim `potion-base-8M:int8`. If you switch binaries on an existing index, `qmd doctor` will report the contract mismatch; run `qmd embed --force` to re-embed under the active contract.
+
+#### Third-party model licenses (`bundled-models` / `pure-rerank`)
+
+- **`minishlab/potion-base-8M` weights:** MIT License.
+- **`cross-encoder/ms-marco-MiniLM-L-6-v2` weights:** Apache License 2.0.
+
 ### Opening indexes, direct records, and transactions
 
 ```rust
@@ -296,6 +346,10 @@ deterministic fusion without downloading a model:
 
 ```bash
 cargo test -p qmd-rs --test retrieval_quality
+
+# With bundled pure-Rust models, also validates end-to-end hybrid + rerank quality and lazy reload:
+QMD_BUNDLED_MODELS_DIR=/var/tmp/qmd-bundled-models \
+  cargo test -p qmd-rs --no-default-features --features bundled-models --test retrieval_quality
 ```
 
 ## Reliability improvements

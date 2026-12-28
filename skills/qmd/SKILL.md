@@ -207,4 +207,5 @@ status, followed by `qmd cleanup` and `qmd embed --force`.
 - **Do not mutate indexes casually.** `qmd collection add`, `qmd update`, `qmd embed`, and `qmd cleanup` change local state and can be CPU/GPU intensive.
 - **Collection names matter.** Specify `-c <name>` to isolate search when multiple collections exist.
 - **Scoped databases:** Set `QMD_INDEX=/path/to/index.sqlite` (or pass `--index <path>`) to target a private or project-specific index rather than the host shared index.
-- **Inspect diagnostics when needed.** If vector search warns of fingerprint mismatches, verify with `qmd doctor` before running `qmd embed --force`.
+- **Model overrides (pure-Rust builds):** Builds with `model2vec` / `pure-rerank` accept `--model2vec-path` (`QMD_MODEL2VEC_PATH`) and `--reranker-path` (`QMD_RERANKER_PATH`); `bundled-models` builds embed both models and require no flags or downloads.
+- **Inspect diagnostics when needed.** If vector search warns of fingerprint or dimension mismatches (for example after switching between 384-dim ONNX and 256-dim `potion-base-8M:int8` binaries), verify with `qmd doctor` before running `qmd embed --force`.

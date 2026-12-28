@@ -32,10 +32,14 @@ jobs:
       - run: cargo clippy --locked -p qmd-rs --no-default-features --features llm --all-targets -- -D warnings
       - run: cargo clippy --locked -p qmd-rs --no-default-features --features model2vec --all-targets -- -D warnings
       - run: cargo test --locked -p qmd-rs --no-default-features --features model2vec
+      - run: cargo clippy --locked -p qmd-rs --no-default-features --features pure-rerank --all-targets -- -D warnings
+      - run: cargo test --locked -p qmd-rs --no-default-features --features pure-rerank
       - run: cargo clippy --locked -p qmd-rs --no-default-features --features model2vec,fastembed-dynamic --all-targets -- -D warnings
       - run: cargo clippy --locked -p qmd-rs-cli --no-default-features --features model2vec --all-targets -- -D warnings
       - run: cargo test --locked -p qmd-rs-cli --no-default-features --features model2vec
-      - run: cargo clippy --locked -p qmd-rs-cli --all-features --all-targets -- -D warnings
+      - run: cargo clippy --locked -p qmd-rs-cli --no-default-features --features model2vec,pure-rerank --all-targets -- -D warnings
+      - run: cargo test --locked -p qmd-rs-cli --no-default-features --features model2vec,pure-rerank
+      - run: cargo clippy --locked -p qmd-rs-cli --features model2vec,pure-rerank --all-targets -- -D warnings
       - name: Smoke-test a fresh index through the CLI
         shell: bash
         run: |

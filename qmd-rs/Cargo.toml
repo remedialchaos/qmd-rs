@@ -57,6 +57,13 @@ llm = ["dep:ureq"]
 # Pure-Rust static embeddings via model2vec-rs (local model files only,
 # int8-quantized in memory, no ONNX Runtime or network dependencies).
 model2vec = ["dep:model2vec-rs", "dep:tokenizers"]
+# Pure-Rust BERT cross-encoder reranker (F32 or per-row int8 safetensors,
+# zero ONNX Runtime, zero C++).
+pure-rerank = ["dep:tokenizers"]
+# Embed pre-prepared int8 embedder + pure-Rust BERT reranker directly into the
+# binary at compile time from `QMD_BUNDLED_MODELS_DIR` (zero external files at
+# runtime).
+bundled-models = ["model2vec", "pure-rerank"]
 
 [[example]]
 name = "model2vec_bench"
