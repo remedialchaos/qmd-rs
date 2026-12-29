@@ -1,8 +1,12 @@
 //! Reranking engine seam.
 //!
 //! [`RerankingEngine`] and [`Scored`] are always available. The concrete
-//! fastembed-backed `Reranker` is compiled only when a `fastembed-*` feature
-//! is enabled.
+//! fastembed-backed `Reranker` is compiled when a `fastembed-*` feature is
+//! enabled, and the pure-Rust `BertReranker` is compiled when `pure-rerank`
+//! (or `bundled-models`) is enabled.
+
+#[cfg(feature = "pure-rerank")]
+pub use crate::bert_rerank::BertReranker;
 
 #[cfg(feature = "fastembed")]
 use fastembed::{RerankInitOptions, RerankerModel, TextRerank};
@@ -23,14 +27,33 @@ pub struct Scored {
 
 /// Narrow engine seam for reranking work.
 ///
-/// Production uses the built-in fastembed cross-encoder (with a
-/// `fastembed-*` feature); the trait lets downstream callers plug in an
-/// API-based reranker or a deterministic test double without pulling in
+/// Built-in implementations include the ONNX `fastembed` cross-encoder
+/// (`fastembed-*` features) and the pure-Rust `BertReranker` (`pure-rerank`
+/// / `bundled-models` features); the trait also lets downstream callers plug
+/// in an API-based reranker or a deterministic test double without pulling in
 /// ONNX models.
 pub trait RerankingEngine: Send {
     /// Rerank documents by relevance to `query`, returning up to `limit`
     /// scored indices sorted by descending relevance.
     fn rerank(&mut self, query: &str, documents: &[&str], limit: usize) -> Result<Vec<Scored>>;
+
+    /// Whether model weights are currently resident in memory.
+    ///
+    /// Engines that hold weights eagerly return `true` by default; lazy or
+    /// reloadable engines (such as `BertReranker`) override this.
+    fn is_loaded(&self) -> bool {
+        true
+    }
+
+    /// Release resident model weights if the engine supports reloading them
+    /// later.
+    ///
+    /// Returning `true` keeps the engine attached so the next rerank call
+    /// reloads lazily; returning `false` tells [`crate::Qmd`] to drop the
+    /// engine handle.
+    fn unload(&mut self) -> bool {
+        false
+    }
 }
 
 /// Cross-encoder reranking engine.

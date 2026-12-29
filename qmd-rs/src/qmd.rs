@@ -18,6 +18,8 @@ use std::path::Path;
 use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
 
+#[cfg(feature = "bundled-models")]
+use crate::bundled;
 use crate::chunk::Chunker;
 use crate::db::{
     Collection, CollectionInfo, Db, DoctorReport, Document, DocumentSummary, IndexStatus,
@@ -27,11 +29,12 @@ use crate::db::{
 use crate::embed::Embedder;
 #[cfg(feature = "model2vec")]
 use crate::embed::Model2VecEmbedder;
-use crate::embed::{
-    DEFAULT_EMBEDDING_DIMS, DEFAULT_MODEL_ID, EmbeddingEngine,
-    default_embedding_fingerprint_with_chunker, embedding_fingerprint_for,
-};
+#[cfg(any(feature = "fastembed", not(feature = "bundled-models")))]
+use crate::embed::{DEFAULT_EMBEDDING_DIMS, DEFAULT_MODEL_ID};
+use crate::embed::{EmbeddingEngine, embedding_fingerprint_for};
 use crate::error::{Error, Result};
+#[cfg(feature = "pure-rerank")]
+use crate::rerank::BertReranker;
 #[cfg(feature = "fastembed")]
 use crate::rerank::Reranker;
 use crate::rerank::{RerankingEngine, Scored};
@@ -252,19 +255,31 @@ impl Qmd {
         self.chunker = chunker;
     }
 
+    /// Default `(model_id, dims)` embedding contract for the active build.
+    const fn default_build_embedding_contract() -> (&'static str, usize) {
+        #[cfg(all(not(feature = "fastembed"), feature = "bundled-models"))]
+        {
+            (
+                bundled::BUNDLED_EMBEDDER_MODEL_ID,
+                bundled::BUNDLED_EMBEDDER_DIMS,
+            )
+        }
+        #[cfg(any(feature = "fastembed", not(feature = "bundled-models")))]
+        {
+            (DEFAULT_MODEL_ID, DEFAULT_EMBEDDING_DIMS)
+        }
+    }
+
     /// Return the fingerprint for this Qmd handle's active embedding contract.
     ///
     /// Derived from the attached embedder's [`EmbeddingEngine::model_id`] and
     /// [`EmbeddingEngine::dimensions`] when one is set, falling back to the
-    /// default contract ([`DEFAULT_MODEL_ID`] / [`DEFAULT_EMBEDDING_DIMS`])
-    /// otherwise — identical to the historical fingerprint.
+    /// active build's default contract otherwise.
     fn current_embedding_fingerprint(&self) -> String {
-        let (model_id, dims) = self
-            .embedder
-            .as_ref()
-            .map_or((DEFAULT_MODEL_ID, DEFAULT_EMBEDDING_DIMS), |engine| {
-                (engine.model_id(), engine.dimensions())
-            });
+        let (model_id, dims) = match self.embedder.as_deref() {
+            Some(engine) => (engine.model_id(), engine.dimensions()),
+            None => Self::default_build_embedding_contract(),
+        };
         embedding_fingerprint_for(
             model_id,
             dims,
@@ -275,11 +290,14 @@ impl Qmd {
 
     /// Ensure the embedder is loaded, lazily initializing on first call.
     ///
-    /// Without a `fastembed-*` feature there is no built-in engine: callers
-    /// must attach one with [`Qmd::set_embedder`] (or
-    /// [`Qmd::with_embedder`]) before any embedding work, and this returns a
-    /// descriptive error otherwise.
-    #[cfg_attr(not(feature = "fastembed"), allow(clippy::needless_pass_by_ref_mut))]
+    /// With `fastembed-*` enabled this initializes the built-in ONNX embedder;
+    /// with `bundled-models` (and without `fastembed-*`) it initializes the
+    /// compile-time bundled `int8` Model2Vec embedder; otherwise callers must
+    /// attach one with [`Qmd::set_embedder`] (or [`Qmd::with_embedder`]).
+    #[cfg_attr(
+        all(not(feature = "fastembed"), not(feature = "bundled-models")),
+        allow(clippy::needless_pass_by_ref_mut)
+    )]
     fn ensure_embedder(&mut self) -> Result<()> {
         if self.embedder.is_some() {
             return Ok(());
@@ -289,14 +307,27 @@ impl Qmd {
             self.embedder = Some(Box::new(Embedder::new()?));
             Ok(())
         }
-        #[cfg(all(not(feature = "fastembed"), feature = "model2vec"))]
+        #[cfg(all(not(feature = "fastembed"), feature = "bundled-models"))]
+        {
+            self.embedder = Some(Box::new(bundled::bundled_embedder()?));
+            Ok(())
+        }
+        #[cfg(all(
+            not(feature = "fastembed"),
+            not(feature = "bundled-models"),
+            feature = "model2vec"
+        ))]
         {
             Err(Error::Embedding(
                 "no embedder configured; attach a Model2VecEmbedder (e.g. via Qmd::with_model2vec_dir or Qmd::set_embedder), enable a fastembed-* feature, or provide a custom EmbeddingEngine"
                     .into(),
             ))
         }
-        #[cfg(all(not(feature = "fastembed"), not(feature = "model2vec")))]
+        #[cfg(all(
+            not(feature = "fastembed"),
+            not(feature = "bundled-models"),
+            not(feature = "model2vec")
+        ))]
         {
             Err(Error::Embedding(
                 "no embedder configured; enable a fastembed-* feature or provide a custom EmbeddingEngine"
@@ -357,6 +388,34 @@ impl Qmd {
         self.reranker = Some(engine);
     }
 
+    /// Configure a lazy, reloadable pure-Rust [`BertReranker`] backed by a
+    /// local model directory, returning the handle for chaining.
+    #[cfg(feature = "pure-rerank")]
+    pub fn with_bert_reranker_dir(self, dir: impl AsRef<Path>) -> Result<Self> {
+        let reranker = BertReranker::from_dir(dir)?;
+        Ok(self.with_reranker(Box::new(reranker)))
+    }
+
+    /// Replace the reranking engine with a lazy, reloadable pure-Rust
+    /// [`BertReranker`] backed by a local model directory.
+    #[cfg(feature = "pure-rerank")]
+    pub fn set_bert_reranker_dir(&mut self, dir: impl AsRef<Path>) -> Result<()> {
+        let reranker = BertReranker::from_dir(dir)?;
+        self.set_reranker(Box::new(reranker));
+        Ok(())
+    }
+
+    /// Attach the compile-time bundled pure-Rust embedder and BERT
+    /// cross-encoder reranker, returning the handle for chaining.
+    #[cfg(feature = "bundled-models")]
+    pub fn with_bundled_models(self) -> Result<Self> {
+        let embedder = bundled::bundled_embedder()?;
+        let reranker = bundled::bundled_reranker()?;
+        Ok(self
+            .with_embedder(Box::new(embedder))
+            .with_reranker(Box::new(reranker)))
+    }
+
     /// Whether an embedding engine currently has model weights loaded in memory.
     ///
     /// Returns `false` when no embedder is attached or when a lazy/reloadable
@@ -369,20 +428,23 @@ impl Qmd {
             .is_some_and(|engine| engine.is_loaded())
     }
 
-    /// Whether a reranking engine is currently attached.
+    /// Whether a reranking engine currently has model weights loaded in memory.
     #[must_use]
     pub fn is_reranker_loaded(&self) -> bool {
-        self.reranker.is_some()
+        self.reranker
+            .as_ref()
+            .is_some_and(|engine| engine.is_loaded())
     }
 
     /// Release the embedding engine's model memory.
     ///
-    /// Reloadable engines (such as a directory-backed `Model2VecEmbedder`)
-    /// drop their resident weights while keeping their directory metadata
-    /// attached, so the next embedding or vector query reloads them
-    /// transparently. With the default `fastembed` build the built-in model
-    /// lazily re-initializes on the next embedding call. Non-reloadable custom
-    /// engines are dropped and must be re-attached with [`Qmd::set_embedder`].
+    /// Reloadable engines (such as a directory- or static-bytes-backed
+    /// `Model2VecEmbedder`) drop their resident weights while keeping their
+    /// backing source attached, so the next embedding or vector query reloads
+    /// them transparently. With `fastembed` or `bundled-models` the built-in
+    /// model lazily re-initializes on the next embedding call. Non-reloadable
+    /// custom engines are dropped and must be re-attached with
+    /// [`Qmd::set_embedder`].
     pub fn unload_embedder(&mut self) {
         if let Some(engine) = self.embedder.as_mut()
             && !engine.unload()
@@ -391,13 +453,17 @@ impl Qmd {
         }
     }
 
-    /// Drop the reranking engine, releasing its model memory.
+    /// Release the reranking engine's model memory.
     ///
-    /// With the default `fastembed` build the built-in model lazily
-    /// re-initializes on the next reranking pass; a custom engine must be
-    /// re-attached with [`Qmd::set_reranker`] to be used again.
+    /// Reloadable engines (such as a directory- or static-bytes-backed
+    /// `BertReranker`) drop their resident weights and reload transparently on
+    /// the next reranking pass; non-reloadable engines are dropped.
     pub fn unload_reranker(&mut self) {
-        self.reranker = None;
+        if let Some(engine) = self.reranker.as_mut()
+            && !engine.unload()
+        {
+            self.reranker = None;
+        }
     }
 
     /// Release both model engines' memory while keeping the database handle and
@@ -1056,14 +1122,20 @@ impl Qmd {
     /// Apply cross-encoder reranking to top results.
     fn apply_reranking(&mut self, query: &str, results: &mut Vec<SearchResult>, limit: usize) {
         if self.reranker.is_none() {
-            // Without the fastembed backend no default engine can be built;
-            // keep the fused RRF order, matching the failure fallback.
+            // Without a built-in reranker backend no default engine can be
+            // constructed; keep the fused RRF order, matching the failure
+            // fallback.
             #[cfg(feature = "fastembed")]
             match Reranker::new() {
                 Ok(r) => self.reranker = Some(Box::new(r)),
                 Err(_) => return,
             }
-            #[cfg(not(feature = "fastembed"))]
+            #[cfg(all(not(feature = "fastembed"), feature = "bundled-models"))]
+            match bundled::bundled_reranker() {
+                Ok(r) => self.reranker = Some(Box::new(r)),
+                Err(_) => return,
+            }
+            #[cfg(all(not(feature = "fastembed"), not(feature = "bundled-models")))]
             return;
         }
 
@@ -1220,12 +1292,13 @@ impl Qmd {
 
     /// Diagnose an existing index through a strictly read-only connection.
     ///
-    /// Validates against the default embedding contract
-    /// ([`DEFAULT_MODEL_ID`] / [`DEFAULT_EMBEDDING_DIMS`]).
+    /// Validates against the active build's default embedding contract.
     pub fn doctor(db_path: impl AsRef<Path>) -> Result<DoctorReport> {
+        let (model_id, dims) = Self::default_build_embedding_contract();
+        let chunker = Chunker::default();
         let fingerprint =
-            default_embedding_fingerprint_with_chunker(DEFAULT_EMBEDDING_DIMS, Chunker::default());
-        Self::doctor_with_fingerprint(db_path, &fingerprint, DEFAULT_EMBEDDING_DIMS)
+            embedding_fingerprint_for(model_id, dims, chunker.max_chars, chunker.overlap_chars);
+        Self::doctor_with_fingerprint(db_path, &fingerprint, dims)
     }
 
     /// Diagnose an existing index against a caller-supplied contract.
@@ -1401,6 +1474,77 @@ fn collect_results(
     }
 }
 
+/// Result of an [`update`](Qmd::update) operation across collections.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct UpdateResult {
+    /// Number of collections processed.
+    pub collections: usize,
+    /// Newly indexed documents.
+    pub indexed: usize,
+    /// Updated documents (content changed).
+    pub updated: usize,
+    /// Unchanged documents.
+    pub unchanged: usize,
+    /// Removed (deactivated) documents.
+    pub removed: usize,
+    /// Files that failed while successful files remained indexed.
+    pub failures: Vec<IndexFailure>,
+}
+
+/// Structured per-file indexing failure.
+#[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
+pub struct IndexFailure {
+    /// Actionable source path.
+    pub path: String,
+    /// Underlying failure reason.
+    pub reason: String,
+}
+
+/// Result of indexing a single collection.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct IndexResult {
+    /// Newly indexed documents.
+    pub indexed: usize,
+    /// Updated documents (content changed).
+    pub updated: usize,
+    /// Unchanged documents.
+    pub unchanged: usize,
+    /// Removed (deactivated) documents.
+    pub removed: usize,
+    /// Files that failed while successful files remained indexed.
+    pub failures: Vec<IndexFailure>,
+}
+
+/// Result of an embedding operation.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EmbedResult {
+    /// Documents embedded.
+    pub embedded: usize,
+    /// Total chunks processed.
+    pub chunks: usize,
+    /// Documents still needing embedding after this run.
+    pub remaining: usize,
+    /// Documents that failed while embedding.
+    pub failures: usize,
+    /// Failure diagnostics for the CLI to display.
+    pub failure_messages: Vec<String>,
+}
+
+/// Directories excluded from indexing.
+const EXCLUDE_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".cache",
+    "vendor",
+    "dist",
+    "build",
+    "target",
+];
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -1412,7 +1556,7 @@ mod tests {
         DoctorCheck, DoctorCheckStatus, DoctorReport, Document, EmbeddingCompatibility,
         OpenOptions, SearchResult, SearchSource,
     };
-    use crate::embed::{EmbeddingEngine, embedding_fingerprint, embedding_fingerprint_for};
+    use crate::embed::{EmbeddingEngine, embedding_fingerprint_for};
     use crate::error::{Error, Result};
     use crate::rerank::{RerankingEngine, Scored};
     use crate::search::Query;
@@ -1753,9 +1897,10 @@ mod tests {
     fn custom_chunker_changes_active_embedding_fingerprint() {
         let mut qmd = Qmd::open_memory().expect("in-memory qmd should open");
         qmd.set_chunker(Chunker::new(100, 10));
+        let (model_id, dims) = Qmd::default_build_embedding_contract();
         assert_eq!(
             qmd.current_embedding_fingerprint(),
-            embedding_fingerprint(384, 100, 10)
+            embedding_fingerprint_for(model_id, dims, 100, 10)
         );
     }
 
@@ -2430,7 +2575,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(not(feature = "fastembed"))]
+    #[cfg(all(not(feature = "fastembed"), not(feature = "bundled-models")))]
     #[test]
     fn vector_search_without_fastembed_or_custom_engine_errors_clearly() {
         let mut qmd = Qmd::open_memory().unwrap();
@@ -2466,74 +2611,3 @@ mod tests {
         assert_eq!(paths(&results), ["a.md", "b.md"]);
     }
 }
-
-/// Result of an [`update`](Qmd::update) operation across collections.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct UpdateResult {
-    /// Number of collections processed.
-    pub collections: usize,
-    /// Newly indexed documents.
-    pub indexed: usize,
-    /// Updated documents (content changed).
-    pub updated: usize,
-    /// Unchanged documents.
-    pub unchanged: usize,
-    /// Removed (deactivated) documents.
-    pub removed: usize,
-    /// Files that failed while successful files remained indexed.
-    pub failures: Vec<IndexFailure>,
-}
-
-/// Structured per-file indexing failure.
-#[derive(Debug, Clone, serde::Serialize)]
-#[non_exhaustive]
-pub struct IndexFailure {
-    /// Actionable source path.
-    pub path: String,
-    /// Underlying failure reason.
-    pub reason: String,
-}
-
-/// Result of indexing a single collection.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct IndexResult {
-    /// Newly indexed documents.
-    pub indexed: usize,
-    /// Updated documents (content changed).
-    pub updated: usize,
-    /// Unchanged documents.
-    pub unchanged: usize,
-    /// Removed (deactivated) documents.
-    pub removed: usize,
-    /// Files that failed while successful files remained indexed.
-    pub failures: Vec<IndexFailure>,
-}
-
-/// Result of an embedding operation.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct EmbedResult {
-    /// Documents embedded.
-    pub embedded: usize,
-    /// Total chunks processed.
-    pub chunks: usize,
-    /// Documents still needing embedding after this run.
-    pub remaining: usize,
-    /// Documents that failed while embedding.
-    pub failures: usize,
-    /// Failure diagnostics for the CLI to display.
-    pub failure_messages: Vec<String>,
-}
-
-/// Directories excluded from indexing.
-const EXCLUDE_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    ".cache",
-    "vendor",
-    "dist",
-    "build",
-    "target",
-];

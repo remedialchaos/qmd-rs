@@ -50,21 +50,32 @@ struct McpContext<'a> {
     index: &'a Path,
     #[cfg(feature = "model2vec")]
     model2vec_path: Option<&'a Path>,
+    #[cfg(feature = "pure-rerank")]
+    reranker_path: Option<&'a Path>,
 }
 
 impl McpContext<'_> {
     fn open_with_embedder(self) -> Result<Qmd, String> {
-        let qmd = Qmd::open(self.index).map_err(|e| e.to_string())?;
+        #[allow(unused_mut)]
+        let mut qmd = Qmd::open(self.index).map_err(|e| e.to_string())?;
+        #[cfg(feature = "bundled-models")]
+        {
+            qmd = qmd.with_bundled_models().map_err(|e| e.to_string())?;
+        }
         #[cfg(feature = "model2vec")]
         if let Some(dir) = self.model2vec_path {
-            return qmd.with_model2vec_dir(dir).map_err(|e| e.to_string());
+            qmd = qmd.with_model2vec_dir(dir).map_err(|e| e.to_string())?;
+        }
+        #[cfg(feature = "pure-rerank")]
+        if let Some(dir) = self.reranker_path {
+            qmd = qmd.with_bert_reranker_dir(dir).map_err(|e| e.to_string())?;
         }
         Ok(qmd)
     }
 }
 
 /// Run the stdio MCP server loop.
-#[cfg(not(feature = "model2vec"))]
+#[cfg(all(not(feature = "model2vec"), not(feature = "pure-rerank")))]
 pub fn run_mcp(index: &Path) -> qmd_rs::Result<()> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -75,7 +86,7 @@ pub fn run_mcp(index: &Path) -> qmd_rs::Result<()> {
 }
 
 /// Run the stdio MCP server loop with an optional Model2Vec model directory.
-#[cfg(feature = "model2vec")]
+#[cfg(all(feature = "model2vec", not(feature = "pure-rerank")))]
 pub fn run_mcp_with_model2vec(index: &Path, model2vec_path: Option<&Path>) -> qmd_rs::Result<()> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -86,6 +97,48 @@ pub fn run_mcp_with_model2vec(index: &Path, model2vec_path: Option<&Path>) -> qm
         McpContext {
             index,
             model2vec_path,
+        },
+        &mut reader,
+        &mut writer,
+    )
+}
+
+/// Run the stdio MCP server loop with an optional pure-Rust BERT reranker directory.
+#[cfg(all(not(feature = "model2vec"), feature = "pure-rerank"))]
+pub fn run_mcp_with_reranker(index: &Path, reranker_path: Option<&Path>) -> qmd_rs::Result<()> {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+
+    run_mcp_io_with_context(
+        McpContext {
+            index,
+            reranker_path,
+        },
+        &mut reader,
+        &mut writer,
+    )
+}
+
+/// Run the stdio MCP server loop with optional local Model2Vec and pure-Rust
+/// BERT reranker directories.
+#[cfg(all(feature = "model2vec", feature = "pure-rerank"))]
+pub fn run_mcp_with_models(
+    index: &Path,
+    model2vec_path: Option<&Path>,
+    reranker_path: Option<&Path>,
+) -> qmd_rs::Result<()> {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+
+    run_mcp_io_with_context(
+        McpContext {
+            index,
+            model2vec_path,
+            reranker_path,
         },
         &mut reader,
         &mut writer,
@@ -104,6 +157,8 @@ pub fn run_mcp_io<R: BufRead, W: Write>(
             index,
             #[cfg(feature = "model2vec")]
             model2vec_path: None,
+            #[cfg(feature = "pure-rerank")]
+            reranker_path: None,
         },
         reader,
         writer,
@@ -852,6 +907,8 @@ mod tests {
                 McpContext {
                     index: &db_path,
                     model2vec_path: Some(&model_dir),
+                    #[cfg(feature = "pure-rerank")]
+                    reranker_path: None,
                 },
                 &mut reader,
                 &mut writer,

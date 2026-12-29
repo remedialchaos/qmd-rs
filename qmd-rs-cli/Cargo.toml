@@ -23,6 +23,8 @@ serde_json.workspace = true
 [features]
 default = ["qmd-rs/default"]
 model2vec = ["qmd-rs/model2vec"]
+pure-rerank = ["qmd-rs/pure-rerank"]
+bundled-models = ["model2vec", "pure-rerank", "qmd-rs/bundled-models"]
 
 [lints]
 workspace = true

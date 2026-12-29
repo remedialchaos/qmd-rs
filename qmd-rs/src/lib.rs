@@ -1,9 +1,10 @@
 //! QMD — Query Markdown Documents.
 //!
 //! Local search engine for markdown files combining FTS5 (BM25) and
-//! sqlite-vec (vector KNN) over a single local SQLite index, with ONNX
-//! embeddings and reranking via opt-in `fastembed-*` features or fully
-//! pluggable custom engines.
+//! sqlite-vec (vector KNN) over a single local SQLite index, with default ONNX
+//! embeddings and reranking (`fastembed-*`), optional pure-Rust `int8`
+//! embeddings and BERT cross-encoder reranking (`model2vec`, `pure-rerank`,
+//! `bundled-models`), or fully pluggable custom engines.
 //!
 //! # Quick start
 //!
@@ -33,6 +34,10 @@ compile_error!(
      strategies; enable at most one of them"
 );
 
+#[cfg(feature = "pure-rerank")]
+mod bert_rerank;
+#[cfg(feature = "bundled-models")]
+pub mod bundled;
 pub mod chunk;
 pub mod db;
 pub mod embed;
@@ -58,5 +63,7 @@ pub use qmd::{
     EmbedResult, IndexFailure, IndexResult, MultiGetItem, Qmd, UpdateResult, WriteBatch,
     parse_path_range, slice_body,
 };
+#[cfg(feature = "pure-rerank")]
+pub use rerank::BertReranker;
 pub use rerank::{RerankingEngine, Scored};
 pub use search::{Query, QueryType};

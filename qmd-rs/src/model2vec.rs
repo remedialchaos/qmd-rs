@@ -39,6 +39,16 @@ enum ModelSource {
     /// Local model directory that can be loaded lazily and reloaded after
     /// [`Model2VecEmbedder::unload`].
     Dir(PathBuf),
+    /// Static embedded bytes (e.g. via `include_bytes!`) that load lazily and
+    /// reload transparently after [`Model2VecEmbedder::unload`].
+    StaticBytes {
+        /// `tokenizer.json` bytes.
+        tokenizer: &'static [u8],
+        /// `model.safetensors` bytes.
+        model: &'static [u8],
+        /// `config.json` bytes.
+        config: &'static [u8],
+    },
     /// In-memory model constructed from bytes or slices (cannot reload once
     /// unloaded).
     InMemory,
@@ -114,6 +124,33 @@ impl Model2VecEmbedder {
     pub fn with_model_id(mut self, model_id: impl AsRef<str>) -> Result<Self> {
         self.model_id = normalize_int8_model_id(model_id.as_ref())?;
         Ok(self)
+    }
+
+    /// Configure a lazy, reloadable embedder backed by static embedded bytes
+    /// (for example, `include_bytes!`).
+    ///
+    /// Only inspects the small safetensors header at construction time to
+    /// validate layout and discover [`EmbeddingEngine::dimensions`]; weights
+    /// load on first embed or vector query and reload transparently after
+    /// [`unload`](Self::unload).
+    pub fn from_static_bytes(
+        model_id: impl AsRef<str>,
+        tokenizer_bytes: &'static [u8],
+        model_bytes: &'static [u8],
+        config_bytes: &'static [u8],
+    ) -> Result<Self> {
+        let normalized_id = normalize_int8_model_id(model_id.as_ref())?;
+        let dims = inspect_safetensors_dims_from_slice(model_bytes, "<static-bytes>")?;
+        Ok(Self {
+            source: ModelSource::StaticBytes {
+                tokenizer: tokenizer_bytes,
+                model: model_bytes,
+                config: config_bytes,
+            },
+            model: None,
+            model_id: normalized_id,
+            dims,
+        })
     }
 
     /// Load a Model2Vec model directly from in-memory file bytes and keep its
@@ -240,7 +277,10 @@ impl Model2VecEmbedder {
         if had_model {
             trim_allocator();
         }
-        matches!(self.source, ModelSource::Dir(_))
+        matches!(
+            self.source,
+            ModelSource::Dir(_) | ModelSource::StaticBytes { .. }
+        )
     }
 
     /// Local directory backing this embedder, if constructed via
@@ -250,7 +290,7 @@ impl Model2VecEmbedder {
     pub fn model_dir(&self) -> Option<&Path> {
         match &self.source {
             ModelSource::Dir(path) => Some(path.as_path()),
-            ModelSource::InMemory => None,
+            ModelSource::StaticBytes { .. } | ModelSource::InMemory => None,
         }
     }
 
@@ -275,6 +315,26 @@ impl Model2VecEmbedder {
                             dir.display(),
                             self.dims,
                             loaded_dims
+                        )));
+                    }
+                    self.model = Some(loaded);
+                    trim_allocator();
+                }
+                ModelSource::StaticBytes {
+                    tokenizer,
+                    model,
+                    config,
+                } => {
+                    let loaded = StaticModel::from_bytes(tokenizer, model, config, None)
+                        .map_err(|e| {
+                            Error::Embedding(format!("failed to load static model2vec bytes: {e}"))
+                        })?
+                        .quantize_int8();
+                    let loaded_dims = loaded.dim();
+                    if loaded_dims != self.dims {
+                        return Err(Error::Embedding(format!(
+                            "model2vec dimension mismatch on static reload: expected {}, got {}",
+                            self.dims, loaded_dims
                         )));
                     }
                     self.model = Some(loaded);
@@ -446,10 +506,52 @@ fn inspect_safetensors_dims(safetensors_path: &Path) -> Result<usize> {
         ))
     })?;
 
-    let header: Value = serde_json::from_slice(&header_bytes).map_err(|e| {
+    parse_safetensors_dims_from_header(&header_bytes, &safetensors_path.display().to_string())
+}
+
+/// Inspect only the JSON header of an in-memory `model.safetensors` slice to
+/// validate the embedding tensor and extract its vector width.
+fn inspect_safetensors_dims_from_slice(raw: &[u8], source_label: &str) -> Result<usize> {
+    let len_buf: [u8; 8] = raw
+        .get(..8)
+        .ok_or_else(|| {
+            Error::Embedding(format!(
+                "safetensors payload shorter than 8 bytes in {source_label}"
+            ))
+        })?
+        .try_into()
+        .map_err(|_| {
+            Error::Embedding(format!(
+                "failed to read safetensors header length from {source_label}"
+            ))
+        })?;
+    let header_len_u64 = u64::from_le_bytes(len_buf);
+    let header_len = usize::try_from(header_len_u64).map_err(|_| {
         Error::Embedding(format!(
-            "failed to parse safetensors header JSON in {}: {e}",
-            safetensors_path.display()
+            "safetensors header length overflow in {source_label}"
+        ))
+    })?;
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        return Err(Error::Embedding(format!(
+            "invalid safetensors header length ({header_len} bytes) in {source_label}"
+        )));
+    }
+    let header_end = 8usize.checked_add(header_len).ok_or_else(|| {
+        Error::Embedding(format!(
+            "safetensors header offset overflow in {source_label}"
+        ))
+    })?;
+    let header_bytes = raw.get(8..header_end).ok_or_else(|| {
+        Error::Embedding(format!("truncated safetensors header in {source_label}"))
+    })?;
+    parse_safetensors_dims_from_header(header_bytes, source_label)
+}
+
+/// Parse a safetensors JSON header and return the embedding vector width.
+fn parse_safetensors_dims_from_header(header_bytes: &[u8], source_label: &str) -> Result<usize> {
+    let header: Value = serde_json::from_slice(header_bytes).map_err(|e| {
+        Error::Embedding(format!(
+            "failed to parse safetensors header JSON in {source_label}: {e}"
         ))
     })?;
 
@@ -458,22 +560,15 @@ fn inspect_safetensors_dims(safetensors_path: &Path) -> Result<usize> {
         .or_else(|| header.get("0"))
         .or_else(|| header.get("embedding.weight"))
         .ok_or_else(|| {
-            Error::Embedding(format!(
-                "embeddings tensor not found in {}",
-                safetensors_path.display()
-            ))
+            Error::Embedding(format!("embeddings tensor not found in {source_label}"))
         })?;
 
     let dtype = tensor.get("dtype").and_then(Value::as_str).ok_or_else(|| {
-        Error::Embedding(format!(
-            "embeddings tensor missing dtype in {}",
-            safetensors_path.display()
-        ))
+        Error::Embedding(format!("embeddings tensor missing dtype in {source_label}"))
     })?;
     if !matches!(dtype, "F32" | "F16" | "I8") {
         return Err(Error::Embedding(format!(
-            "unsupported model2vec tensor dtype '{dtype}' in {}",
-            safetensors_path.display()
+            "unsupported model2vec tensor dtype '{dtype}' in {source_label}"
         )));
     }
 
@@ -481,15 +576,11 @@ fn inspect_safetensors_dims(safetensors_path: &Path) -> Result<usize> {
         .get("shape")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            Error::Embedding(format!(
-                "embeddings tensor missing shape in {}",
-                safetensors_path.display()
-            ))
+            Error::Embedding(format!("embeddings tensor missing shape in {source_label}"))
         })?;
     if shape.len() != 2 {
         return Err(Error::Embedding(format!(
-            "embeddings tensor is not 2-D in {}",
-            safetensors_path.display()
+            "embeddings tensor is not 2-D in {source_label}"
         )));
     }
     let rows = shape[0].as_u64().and_then(|v| usize::try_from(v).ok());
@@ -497,8 +588,7 @@ fn inspect_safetensors_dims(safetensors_path: &Path) -> Result<usize> {
     match (rows, cols) {
         (Some(r), Some(c)) if r > 0 && c > 0 => Ok(c),
         _ => Err(Error::Embedding(format!(
-            "invalid embeddings tensor shape in {}",
-            safetensors_path.display()
+            "invalid embeddings tensor shape in {source_label}"
         ))),
     }
 }
