@@ -1474,6 +1474,77 @@ fn collect_results(
     }
 }
 
+/// Result of an [`update`](Qmd::update) operation across collections.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct UpdateResult {
+    /// Number of collections processed.
+    pub collections: usize,
+    /// Newly indexed documents.
+    pub indexed: usize,
+    /// Updated documents (content changed).
+    pub updated: usize,
+    /// Unchanged documents.
+    pub unchanged: usize,
+    /// Removed (deactivated) documents.
+    pub removed: usize,
+    /// Files that failed while successful files remained indexed.
+    pub failures: Vec<IndexFailure>,
+}
+
+/// Structured per-file indexing failure.
+#[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
+pub struct IndexFailure {
+    /// Actionable source path.
+    pub path: String,
+    /// Underlying failure reason.
+    pub reason: String,
+}
+
+/// Result of indexing a single collection.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct IndexResult {
+    /// Newly indexed documents.
+    pub indexed: usize,
+    /// Updated documents (content changed).
+    pub updated: usize,
+    /// Unchanged documents.
+    pub unchanged: usize,
+    /// Removed (deactivated) documents.
+    pub removed: usize,
+    /// Files that failed while successful files remained indexed.
+    pub failures: Vec<IndexFailure>,
+}
+
+/// Result of an embedding operation.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EmbedResult {
+    /// Documents embedded.
+    pub embedded: usize,
+    /// Total chunks processed.
+    pub chunks: usize,
+    /// Documents still needing embedding after this run.
+    pub remaining: usize,
+    /// Documents that failed while embedding.
+    pub failures: usize,
+    /// Failure diagnostics for the CLI to display.
+    pub failure_messages: Vec<String>,
+}
+
+/// Directories excluded from indexing.
+const EXCLUDE_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".cache",
+    "vendor",
+    "dist",
+    "build",
+    "target",
+];
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -2540,74 +2611,3 @@ mod tests {
         assert_eq!(paths(&results), ["a.md", "b.md"]);
     }
 }
-
-/// Result of an [`update`](Qmd::update) operation across collections.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct UpdateResult {
-    /// Number of collections processed.
-    pub collections: usize,
-    /// Newly indexed documents.
-    pub indexed: usize,
-    /// Updated documents (content changed).
-    pub updated: usize,
-    /// Unchanged documents.
-    pub unchanged: usize,
-    /// Removed (deactivated) documents.
-    pub removed: usize,
-    /// Files that failed while successful files remained indexed.
-    pub failures: Vec<IndexFailure>,
-}
-
-/// Structured per-file indexing failure.
-#[derive(Debug, Clone, serde::Serialize)]
-#[non_exhaustive]
-pub struct IndexFailure {
-    /// Actionable source path.
-    pub path: String,
-    /// Underlying failure reason.
-    pub reason: String,
-}
-
-/// Result of indexing a single collection.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct IndexResult {
-    /// Newly indexed documents.
-    pub indexed: usize,
-    /// Updated documents (content changed).
-    pub updated: usize,
-    /// Unchanged documents.
-    pub unchanged: usize,
-    /// Removed (deactivated) documents.
-    pub removed: usize,
-    /// Files that failed while successful files remained indexed.
-    pub failures: Vec<IndexFailure>,
-}
-
-/// Result of an embedding operation.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct EmbedResult {
-    /// Documents embedded.
-    pub embedded: usize,
-    /// Total chunks processed.
-    pub chunks: usize,
-    /// Documents still needing embedding after this run.
-    pub remaining: usize,
-    /// Documents that failed while embedding.
-    pub failures: usize,
-    /// Failure diagnostics for the CLI to display.
-    pub failure_messages: Vec<String>,
-}
-
-/// Directories excluded from indexing.
-const EXCLUDE_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    ".cache",
-    "vendor",
-    "dist",
-    "build",
-    "target",
-];
